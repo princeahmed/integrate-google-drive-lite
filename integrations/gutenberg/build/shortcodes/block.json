@@ -3,7 +3,7 @@
   "apiVersion": 2,
   "name": "igd/shortcodes",
   "version": "1.0.0",
-  "title": "Google Drive Modules",
+  "title": "Google Drive Module",
   "category": "igd-category",
   "icon": "shortcode",
   "description": "Insert an existing Google Drive module or create a new one.",

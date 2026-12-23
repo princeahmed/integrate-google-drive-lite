@@ -16,7 +16,7 @@ class Shortcodes extends \ET_Builder_Module {
 	);
 
 	public function init() {
-		$this->name = esc_html__( 'Google Drive Modules', 'integrate-google-drive' );
+		$this->name = esc_html__( 'Google Drive Module', 'integrate-google-drive' );
 
 
 		$this->settings_modal_toggles = [
@@ -46,7 +46,7 @@ class Shortcodes extends \ET_Builder_Module {
 
 	public function get_fields() {
 
-		$shortcodes = Shortcode::get_shortcodes();
+		$shortcodes = Shortcode::get_shortcodes( false );
 
 		if ( ! empty( $shortcodes ) ) {
 			$shortcodes = array_column( $shortcodes, 'title', 'id' );
@@ -59,10 +59,10 @@ class Shortcodes extends \ET_Builder_Module {
 		return array(
 
 			'id'           => array(
-				'label'           => esc_html__( 'Google Drive Modules', 'integrate-google-drive' ),
-				'type'            => 'igd_configure',
+				'label'           => esc_html__( 'Google Drive Module', 'integrate-google-drive' ),
+				'type'            => 'select',
 				'option_category' => 'configuration',
-				'description'     => esc_html__( 'Select an existing Google Drive module or crate a new one.', 'integrate-google-drive' ),
+				'description'     => esc_html__( 'Select an existing Google Drive module or create a new one from the Google Drive module builder.', 'integrate-google-drive' ),
 				'toggle_slug'     => 'main_content',
 				'default'         => '',
 				'options'         => $options,
@@ -94,7 +94,46 @@ class Shortcodes extends \ET_Builder_Module {
 			return;
 		}
 
+		$post_id = $this->get_context_post_id();
+
+		if ( $post_id ) {
+			Shortcode::set_context_post_id( $post_id );
+		}
+
 		return Shortcode::instance()->render_shortcode( [ 'id' => $id, ] );
+	}
+
+	private function get_context_post_id() {
+		if ( class_exists( '\ET_Builder_Element' ) ) {
+			$post_id = \ET_Builder_Element::get_current_post_id();
+
+			if ( $post_id ) {
+				return absint( $post_id );
+			}
+		}
+
+		foreach ( [ 'post_id', 'post', 'p', 'page_id' ] as $key ) {
+			if ( ! empty( $_REQUEST[ $key ] ) ) {
+				return absint( $_REQUEST[ $key ] );
+			}
+		}
+
+		$referrer = wp_get_raw_referer();
+
+		if ( empty( $referrer ) ) {
+			return 0;
+		}
+
+		$query = [];
+		parse_str( (string) wp_parse_url( $referrer, PHP_URL_QUERY ), $query );
+
+		foreach ( [ 'post', 'post_id', 'p', 'page_id' ] as $key ) {
+			if ( ! empty( $query[ $key ] ) ) {
+				return absint( $query[ $key ] );
+			}
+		}
+
+		return absint( url_to_postid( $referrer ) );
 	}
 }
 

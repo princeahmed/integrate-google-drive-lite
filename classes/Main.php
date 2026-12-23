@@ -58,11 +58,24 @@ final class Main {
         Enqueue::instance();
         Ajax::instance();
         Shortcode::instance();
+        ShortcodeLocations::instance();
+        UserFolders::instance();
         Hooks::instance();
         Integrations::instance();
+        // Uploads a form submission may attach (see FormUploads::claim)
+        add_action(
+            'igd_upload_post_process',
+            [FormUploads::class, 'remember'],
+            10,
+            2
+        );
         if ( is_admin() ) {
             Admin::instance();
         }
+        // Insights admin page (data needs PRO; the free version shows a preview)
+        Insights::instance();
+        // Backup & Migration to Google Drive
+        Backup\Manager::instance();
     }
 
     /**
@@ -74,6 +87,8 @@ final class Main {
         register_uninstall_hook( IGD_FILE, [__CLASS__, 'uninstall'] );
         add_action( 'admin_notices', [$this, 'render_notices'], 15 );
         add_action( 'plugins_loaded', [$this, 'load_textdomain'] );
+        // Apply table changes from plugin updates (once per database version)
+        add_action( 'admin_init', [Install::class, 'maybe_upgrade_db'] );
         $plugin = plugin_basename( IGD_FILE );
         add_filter(
             'plugin_row_meta',
@@ -149,14 +164,55 @@ final class Main {
      * Uninstall callback.
      */
     public static function uninstall() : void {
-        Install::deactivate();
-        if ( Helpers::get_settings( 'deleteData' ) ) {
-            delete_option( 'igd_tokens' );
-            delete_option( 'igd_accounts' );
-            delete_option( 'igd_settings' );
-            delete_option( 'igd_cached_folders' );
-            Helpers::delete_cache();
+        // Freemius and WordPress may both call this; only run once per request
+        static $done = false;
+        if ( $done ) {
+            return;
         }
+        $done = true;
+        if ( is_multisite() && function_exists( 'get_sites' ) ) {
+            foreach ( get_sites( [
+                'fields' => 'ids',
+                'number' => 0,
+            ] ) as $site_id ) {
+                switch_to_blog( $site_id );
+                self::uninstall_site();
+                restore_current_blog();
+            }
+            return;
+        }
+        self::uninstall_site();
+    }
+
+    /**
+     * Clean up one site. Data is removed only when "Delete all plugin data" is on for that site.
+     */
+    private static function uninstall_site() : void {
+        global $wpdb;
+        Install::deactivate();
+        $settings = Settings::all();
+        if ( empty( $settings['deleteData'] ) ) {
+            return;
+        }
+        // Watermark copies kept in uploads
+        if ( class_exists( '\\IGD\\Watermark\\WatermarkCache' ) ) {
+            ( new \IGD\Watermark\WatermarkCache() )->clear( true );
+        }
+        // Plugin tables: cached files, activity, client reviews and modules
+        foreach ( [
+            'integrate_google_drive_files',
+            'integrate_google_drive_logs',
+            'integrate_google_drive_selections',
+            'integrate_google_drive_shortcodes'
+        ] as $table ) {
+            $wpdb->query( "DROP TABLE IF EXISTS {$wpdb->prefix}{$table}" );
+            // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+        }
+        // Options, transients and user data written by the plugin (all use the igd_ prefix)
+        $wpdb->query( "DELETE FROM {$wpdb->options} WHERE option_name LIKE 'igd\\_%' OR option_name LIKE '\\_transient\\_igd\\_%' OR option_name LIKE '\\_transient\\_timeout\\_igd\\_%' OR option_name LIKE '\\_site\\_transient\\_igd\\_%' OR option_name LIKE '\\_site\\_transient\\_timeout\\_igd\\_%'" );
+        $wpdb->query( "DELETE FROM {$wpdb->usermeta} WHERE meta_key LIKE 'igd\\_%' OR meta_key LIKE '{$wpdb->prefix}igd\\_%'" );
+        // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+        wp_cache_flush();
     }
 
     /**

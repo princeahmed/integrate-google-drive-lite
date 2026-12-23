@@ -2,6 +2,8 @@
 
 namespace IGD;
 
+use IGD\Updates\Migration_1_5_1;
+
 defined( 'ABSPATH' ) || exit();
 
 /**
@@ -50,8 +52,11 @@ class Hooks {
         add_filter( 'cron_schedules', [ $this, 'cron_schedules' ] );
         add_action( 'init', [ $this, 'init_cron_job' ] );
 
-        // Sync cloud files
-        add_action( 'igd_sync_interval', 'igd_delete_cache' );
+        // Sync cloud files: only what changed in Google Drive
+        add_action( 'igd_sync_interval', [ Helpers::class, 'sync_changes' ] );
+
+        // Cached folder listings: forget them when files are changed through the plugin
+        ListingCache::init();
 
         // Restore sharing permissions
         add_action( 'igd_restore_sharing_interval', [ $this, 'restore_sharing_interval' ] );
@@ -69,14 +74,22 @@ class Hooks {
 
         $table = $wpdb->prefix . 'integrate_google_drive_logs';
 
-        // Retrieve files shared within the interval
+        // Files shared since the last run (or within the interval the first time)
+        $since = get_option( 'igd_restore_sharing_last' );
+        $now   = current_time( 'mysql' );
+        if ( ! $since ) {
+            $since = wp_date( 'Y-m-d H:i:s', current_time( 'timestamp', true ) - max( 1, (int) $interval ) * HOUR_IN_SECONDS );
+        }
+
         $results = $wpdb->get_results(
                 $wpdb->prepare(
-                        "SELECT file_id, account_id FROM {$table} WHERE type = 'shared' AND created_at BETWEEN DATE_SUB(NOW(), INTERVAL %d HOUR) AND NOW()",
-                        $interval
+                        "SELECT DISTINCT file_id, account_id FROM {$table} WHERE type = 'shared' AND created_at BETWEEN %s AND %s",
+                        $since, $now
                 ),
                 ARRAY_A
         );
+
+        update_option( 'igd_restore_sharing_last', $now, false );
 
         if ( empty( $results ) ) {
             return; // No recent shared files found
@@ -119,6 +132,8 @@ class Hooks {
      * @param array $api_params API parameters.
      */
     private function restore_account_permissions( $account_id, $files, $api_params ) {
+        $client = null;
+
         try {
             $app_instance = App::instance( $account_id );
             $client       = $app_instance->client;
@@ -133,7 +148,9 @@ class Hooks {
             }
 
             $batch->execute();
-            $client->setUseBatch( false );
+
+            // Cached copies still say "shared": drop them so the next preview shares again if needed
+            Files::delete_ids( $files, $account_id );
 
         } catch ( \Exception $ex ) {
             error_log(
@@ -143,6 +160,11 @@ class Hooks {
                             esc_attr( $ex->getMessage() )
                     )
             );
+        } finally {
+            // Later requests in this process must not stay in batch mode after an error
+            if ( $client ) {
+                $client->setUseBatch( false );
+            }
         }
     }
 
@@ -176,7 +198,7 @@ class Hooks {
         }
 
         $schedules['igd_sync_interval'] = [
-                'interval' => $interval,
+                'interval' => (int) $interval,
                 'display'  => __( 'Integrate Google Drive Synchronize Interval', 'integrate-google-drive' ),
         ];
 
@@ -198,7 +220,7 @@ class Hooks {
         }
 
         // Convert hours to seconds
-        $interval = $interval * HOUR_IN_SECONDS;
+        $interval = max( 1, (int) $interval ) * HOUR_IN_SECONDS;
 
         $schedules['igd_restore_sharing_interval'] = [
                 'interval' => $interval,
@@ -235,6 +257,8 @@ class Hooks {
             $interval = intval( Helpers::get_settings( 'customSyncInterval', 3600 ) );
         }
 
+        $interval = (int) $interval;
+
         // Validate interval is at least 60 seconds
         if ( $interval < 60 ) {
             wp_clear_scheduled_hook( $sync_hook );
@@ -245,10 +269,10 @@ class Hooks {
         $schedules = wp_get_schedules();
         $schedule  = wp_get_schedule( $sync_hook );
 
-        $scheduled_interval = ! empty( $schedules[ $schedule ] ) ? $schedules[ $schedule ]['interval'] : false;
+        $scheduled_interval = ! empty( $schedules[ $schedule ] ) ? (int) $schedules[ $schedule ]['interval'] : false;
 
         // If settings changed, clear previous hook
-        if ( $scheduled_interval !== $interval ) {
+        if ( false !== $scheduled_interval && $scheduled_interval !== $interval ) {
             wp_clear_scheduled_hook( $sync_hook );
         }
 
@@ -279,12 +303,15 @@ class Hooks {
         }
 
         // Convert hours to seconds
-        $interval = $interval * HOUR_IN_SECONDS;
+        $interval = max( 1, (int) $interval ) * HOUR_IN_SECONDS;
 
-        $scheduled_interval = igd_pro_get_scheduled_interval( $restore_hook );
+        $schedule  = wp_get_schedule( $restore_hook );
+        $schedules = wp_get_schedules();
+
+        $scheduled_interval = ! empty( $schedules[ $schedule ] ) ? (int) $schedules[ $schedule ]['interval'] : false;
 
         // If settings changed, clear previous hook
-        if ( $scheduled_interval !== $interval ) {
+        if ( false !== $scheduled_interval && $scheduled_interval !== $interval ) {
             wp_clear_scheduled_hook( $restore_hook );
         }
 
@@ -301,9 +328,10 @@ class Hooks {
      * Set up custom Google credentials
      */
     private function setup_custom_credentials() {
-        $clientID     = Helpers::get_settings( 'clientID' );
-        $clientSecret = Helpers::get_settings( 'clientSecret' );
-        $ownApp       = Helpers::get_settings( 'ownApp' );
+        $settings     = Settings::all();
+        $clientID     = ! empty( $settings['clientID'] ) ? sanitize_text_field( $settings['clientID'] ) : '';
+        $clientSecret = ! empty( $settings['clientSecret'] ) ? sanitize_text_field( $settings['clientSecret'] ) : '';
+        $ownApp       = ! empty( $settings['ownApp'] );
 
         if ( ! empty( $ownApp ) && ! empty( $clientID ) && ! empty( $clientSecret ) ) {
             add_filter( 'igd/client_id', function () use ( $clientID ) {
@@ -324,8 +352,11 @@ class Hooks {
      * Set up file operation handlers
      */
     private function setup_file_operations() {
-        // Preview image handling
-        add_action( 'template_redirect', [ $this, 'preview_image' ] );
+
+        // Run before WordPress canonical redirects for subfolder email links.
+        add_action( 'template_redirect', [ PdfPreview::class, 'handle_request' ], 0 );
+        // Preview image handling: answered on init, before WordPress builds a page for the address
+        add_action( 'init', [ $this, 'preview_image' ], 20 );
 
         // Direct content display
         add_action( 'template_redirect', [ $this, 'direct_content' ] );
@@ -353,23 +384,33 @@ class Hooks {
      * Processes migrations incrementally to avoid timeouts on large datasets.
      */
     public function run_migration() {
-        if ( ! class_exists( '\IGD\Migration_1_5_1' ) ) {
-            include_once IGD_INCLUDES . '/updates/class-migration-1.5.1.php';
-        }
 
         $instance = Migration_1_5_1::instance();
 
-        while ( true ) {
-            $result = $instance->run_batch();
+        // Work for at most ~20 seconds per run; an unfinished migration continues on the next run
+        $deadline = microtime( true ) + 20;
 
-            // Check if migration is complete
-            if ( ! empty( $result['completed'] ) ) {
-                delete_option( 'igd_migration_1_5_1_status' );
-                break;
+        for ( $batch = 0; $batch < 500 && microtime( true ) < $deadline; $batch ++ ) {
+            try {
+                $result = $instance->run_batch();
+            } catch ( \Throwable $e ) {
+                error_log( 'IGD migration stopped: ' . $e->getMessage() );
+
+                return;
             }
 
-            // Optional: sleep to avoid timeouts on large migrations
-            usleep( 200000 ); // 200ms
+            if ( ! empty( $result['completed'] ) ) {
+                delete_option( 'igd_migration_1_5_1_status' );
+
+                return;
+            }
+
+            usleep( 200000 );
+        }
+
+        // Not finished: pick up again shortly
+        if ( ! wp_next_scheduled( 'igd_migration_background_process' ) ) {
+            wp_schedule_single_event( time() + 30, 'igd_migration_background_process' );
         }
     }
 
@@ -381,19 +422,11 @@ class Hooks {
     public function add_rewrite_rules() {
         // Register query tags
         add_rewrite_tag( '%igd-modules%', '([0-9]+)' );
-        add_rewrite_tag( '%igd-tables%', '([0-9]+)' );
 
         // Module rewrite rule
         add_rewrite_rule(
                 '^igd-modules/([0-9]+)/?$',
                 'index.php?igd-modules=$matches[1]',
-                'top'
-        );
-
-        // Table rewrite rule
-        add_rewrite_rule(
-                '^igd-tables/([0-9]+)/?$',
-                'index.php?igd-tables=$matches[1]',
                 'top'
         );
 
@@ -413,7 +446,7 @@ class Hooks {
 
         $id = esc_attr( $module_id );
 
-        $module = Shortcode::get_shortcode( $id );
+        $module = ModuleStore::get_shortcode( $id );
 
         if ( ! $module ) {
             wp_die( esc_html__( 'Invalid module ID.', 'integrate-google-drive' ), 400 );
@@ -506,41 +539,15 @@ class Hooks {
     }
 
     public function direct_download() {
-
         if ( get_query_var( 'igd_download' ) ) {
-
-            $file_id = ! empty( $_REQUEST['id'] ) ? sanitize_text_field( $_REQUEST['id'] ) : '';
-
-            $file_ids = ! empty( $_REQUEST['file_ids'] ) ? json_decode( base64_decode( sanitize_text_field( $_REQUEST['file_ids'] ) ) ) : [];
-
-            $account_id   = ! empty( $_REQUEST['accountId'] ) ? sanitize_text_field( $_REQUEST['accountId'] ) : '';
-            $mimetype     = ! empty( $_REQUEST['mimetype'] ) ? sanitize_text_field( $_REQUEST['mimetype'] ) : false;
-            $ignore_limit = ! empty( $_REQUEST['ignore_limit'] );
-
-            if ( ! empty( $file_ids ) ) {
-                $request_id = ! empty( $_REQUEST['id'] ) ? sanitize_text_field( $_REQUEST['id'] ) : '';
-
-                Helpers::download_zip( $file_ids, $request_id, $account_id );
-            } elseif ( ! empty( $file_id ) ) {
-                Download::instance( $file_id, $account_id, $mimetype, false, $ignore_limit )->start_download();
-            }
-
-            exit();
+            Ajax::instance()->download();
         }
     }
 
     public function direct_stream() {
-
         if ( get_query_var( 'igd_stream' ) ) {
-
-            $file_id    = ! empty( $_REQUEST['id'] ) ? sanitize_text_field( $_REQUEST['id'] ) : '';
-            $account_id = ! empty( $_REQUEST['account_id'] ) ? sanitize_text_field( $_REQUEST['account_id'] ) : '';
-
-            Stream::instance( $file_id, $account_id )->stream_content();
-
-            exit();
+            Ajax::instance()->stream_content();
         }
-
     }
 
     /**
@@ -553,6 +560,7 @@ class Hooks {
     public function add_query_vars( $vars ) {
         $new_vars = [
                 'igd_preview_image',
+                'igd_preview',
                 'igd_download',
                 'igd_stream',
                 'direct_file',
@@ -564,122 +572,196 @@ class Hooks {
         return array_merge( $vars, $new_vars );
     }
 
+    /**
+     * Serve the thumbnail of a Drive file that the visitor's browser can't load from Google itself.
+     *
+     * A gallery page can ask for hundreds of these, so the common cases cost as little as possible:
+     * a thumbnail already saved on disk is sent without touching the database or Google Drive, and a
+     * file that could not be found is remembered for a while instead of being looked up on every view.
+     * It runs on `init`, before WordPress builds the page the address would otherwise show.
+     */
     public function preview_image() {
 
-        // Avoid any output before headers
-        if ( headers_sent() || ! get_query_var( 'igd_preview_image' ) ) {
+        if ( empty( $_GET['igd_preview_image'] ) || headers_sent() ) {
             return;
         }
 
-        ob_start();
+        // Saved thumbnails and remembered misses are answered first (plugin.php already tried this
+        // while the plugin loaded; this covers a thumbnail saved since, and sites that load it differently).
+        PreviewImage::serve_saved();
 
-        // Input sanitization
-        $id         = sanitize_text_field( $_GET['id'] ?? '' );
-        $account_id = sanitize_text_field( $_GET['accountId'] ?? '' );
-        $size       = sanitize_key( $_GET['size'] ?? 'medium' );
-        $w          = isset( $_GET['width'] ) ? max( 1, intval( $_GET['width'] ) ) : 300;
-        $h          = isset( $_GET['height'] ) ? max( 1, intval( $_GET['height'] ) ) : 300;
+        $request = PreviewImage::request();
 
-        if ( empty( $id ) ) {
-            status_header( 400 );
-            echo "File ID is required.";
-            exit;
+        if ( ! $request ) {
+            $this->preview_image_error( 400, 'File ID is required.', DAY_IN_SECONDS );
         }
 
-        $app  = App::instance( $account_id );
-        $file = $app->get_file_by_id( $id );
-
-        if ( ! $file ) {
-            status_header( 404 );
-            echo "File not found.";
-            exit;
-        }
-
-        $last_modified = strtotime( $file['updated'] );
-        $etag          = md5( $last_modified );
-
-        // Check for browser caching
-        if (
-                ( isset( $_SERVER['HTTP_IF_MODIFIED_SINCE'] ) && strtotime( $_SERVER['HTTP_IF_MODIFIED_SINCE'] ) === $last_modified ) ||
-                ( isset( $_SERVER['HTTP_IF_NONE_MATCH'] ) && trim( $_SERVER['HTTP_IF_NONE_MATCH'] ) === $etag )
-        ) {
-            status_header( 304 );
-            exit;
-        }
-
-        // Set caching headers
-        header( 'Last-Modified: ' . gmdate( 'D, d M Y H:i:s', $last_modified ) . ' GMT' );
-        header( 'Etag: ' . $etag );
-        header( 'Expires: ' . gmdate( 'D, d M Y H:i:s', time() + 300 ) . ' GMT' );
-        header( 'Cache-Control: must-revalidate' );
-
-        // Determine thumbnail size suffix
-        $suffix_map = [
-                'custom'  => "=w{$w}-h{$h}",
-                'small'   => '=w300-h300',
-                'medium'  => '=h600-nu',
-                'large'   => '=w1024-h768-p-k-nu',
-                'full'    => '=s0',
-                'default' => '=w200-h190-p-k-nu-iv1',
-        ];
-        $attributes = $suffix_map[ $size ] ?? $suffix_map['default'];
-
-        $thumbnail_file = $id . $attributes . '.png';
-        $thumbnail_path = Helpers::get_cache_dir() . '/' . $thumbnail_file;
-
-        // Serve cached image if exists
-        if ( file_exists( $thumbnail_path ) && filemtime( $thumbnail_path ) === $last_modified ) {
-            $info = getimagesize( $thumbnail_path );
-            if ( $info ) {
-                header( "Content-Type: {$info['mime']}" );
-                readfile( $thumbnail_path );
-                exit;
-            }
-        }
-
-        // Download thumbnail from Google
-        $download_url = "https://lh3.google.com/u/0/d/{$id}{$attributes}";
+        $id             = $request['id'];
+        $account_id     = $request['account_id'];
+        $attributes     = $request['attributes'];
+        $cache_dir      = $request['cache_dir'];
+        $thumbnail_path = $request['thumbnail_path'];
+        $miss_path      = $request['miss_path'];
 
         try {
-            $client  = $app->client;
-            $request = new \IGDGoogle_Http_Request( $download_url, 'GET' );
+            // 3. Look the file up: the plugin's own table first, Google Drive only when it isn't there
+            $app  = App::instance( $account_id );
+            $file = $app->get_file_by_id( $id );
 
-            $client->getIo()->setOptions( [
-                    CURLOPT_SSL_VERIFYPEER => false,
-                    CURLOPT_FOLLOWLOCATION => true,
-            ] );
-
-            $response = $client->getAuth()->authenticatedRequest( $request );
-            $headers  = $response->getResponseHeaders();
-            $body     = $response->getResponseBody();
-
-            $content_type = $headers['content-type'] ?? '';
-            if ( strpos( $content_type, 'image' ) === false ) {
-                status_header( 400 );
-                echo "Invalid response type.";
-                exit;
+            if ( ! $file ) {
+                $this->preview_image_missing( $miss_path, 404 === App::$last_lookup_error );
             }
 
-            // Cache and serve
-            file_put_contents( $thumbnail_path, $body );
-            touch( $thumbnail_path, $last_modified );
+            $last_modified = ! empty( $file['updated'] ) ? (int) strtotime( $file['updated'] ) : 0;
 
-            $info = getimagesize( $thumbnail_path );
-            if ( $info ) {
-                header( "Content-Type: {$info['mime']}" );
-                readfile( $thumbnail_path );
-                exit;
+            // The saved thumbnail still matches the file: keep serving it
+            if ( is_file( $thumbnail_path ) && filesize( $thumbnail_path ) > 0 && $last_modified && filemtime( $thumbnail_path ) === $last_modified ) {
+                // Rewriting the times restarts the "checked within a day" clock
+                touch( $thumbnail_path, $last_modified );
+                clearstatcache( true, $thumbnail_path );
+                $this->preview_image_send( $thumbnail_path );
             }
 
-            status_header( 500 );
-            echo "Failed to process the thumbnail.";
-            exit;
+            // 4. Get the thumbnail from Google. One try, short timeout: a slow answer must not hold a PHP worker.
+            $client = $app->client;
 
-        } catch ( \Exception $e ) {
-            status_header( 500 );
-            echo "Error: " . esc_html( $e->getMessage() );
-            exit;
+            if ( ! is_object( $client ) || ! method_exists( $client, 'getAuth' ) ) {
+                $this->preview_image_missing( $miss_path, false );
+            }
+
+            $client->setClassConfig( 'IGDGoogle_Task_Runner', 'retries', 0 );
+
+            // Google's own thumbnail link for the file comes first (it is in the file's details and works for
+            // every kind of account). It expires after some hours, so a failed one is renewed once. The
+            // older address by file ID is the last resort.
+            $fetch = function ( $url ) use ( $client ) {
+                // The library forgets these after each request, so they are set for every one
+                $client->getIo()->setOptions( [
+                        CURLOPT_FOLLOWLOCATION => true,
+                        CURLOPT_CONNECTTIMEOUT => 5,
+                        CURLOPT_TIMEOUT        => 15,
+                ] );
+
+                $response = $client->getAuth()->authenticatedRequest( new \IGDGoogle_Http_Request( $url, 'GET' ) );
+                $headers  = (array) $response->getResponseHeaders();
+
+                return [
+                        'code' => (int) $response->getResponseHttpCode(),
+                        'type' => (string) ( $headers['content-type'] ?? '' ),
+                        'body' => (string) $response->getResponseBody(),
+                ];
+            };
+
+            $is_image = function ( $result ) {
+                return 200 === $result['code'] && false !== strpos( $result['type'], 'image' ) && '' !== $result['body'];
+            };
+
+            $sized_link = function ( $file ) use ( $attributes ) {
+                $link = is_array( $file ) && ! empty( $file['thumbnailLink'] ) ? (string) $file['thumbnailLink'] : '';
+
+                return false !== strpos( $link, 'googleusercontent.com' ) ? preg_replace( '/=s\d+$/', $attributes, $link ) : '';
+            };
+
+            $result = [ 'code' => 0, 'type' => '', 'body' => '' ];
+            $gone   = false;
+            $link   = $sized_link( $file );
+
+            if ( $link ) {
+                $result = $fetch( $link );
+            }
+
+            if ( ! $is_image( $result ) ) {
+                // Ask Drive for the file again: a fresh thumbnail link, or the news that the file is gone
+                $fresh = $app->get_file_by_id( $id, true );
+
+                if ( ! $fresh ) {
+                    $gone = 404 === App::$last_lookup_error;
+
+                    if ( ! $gone ) {
+                        $this->preview_image_missing( $miss_path, false );
+                    }
+                } else {
+                    $file          = $fresh;
+                    $last_modified = ! empty( $file['updated'] ) ? (int) strtotime( $file['updated'] ) : $last_modified;
+                    $fresh_link    = $sized_link( $file );
+
+                    if ( $fresh_link && $fresh_link !== $link ) {
+                        $result = $fetch( $fresh_link );
+                    }
+
+                    if ( ! $is_image( $result ) ) {
+                        $result = $fetch( "https://lh3.google.com/u/0/d/{$id}{$attributes}" );
+                    }
+                }
+            }
+
+            if ( $gone || ! $is_image( $result ) ) {
+                // Google is busy or refused: try again soon. Anything else: this file has no thumbnail.
+                $this->preview_image_missing( $miss_path, $gone || ! in_array( $result['code'], [ 0, 401, 403, 429, 500, 502, 503 ], true ) );
+            }
+
+            $body         = $result['body'];
+            $content_type = $result['type'];
+
+            // Save it for the next visitors (written whole, so nobody is served half a file)
+            $saved = false;
+
+            if ( wp_mkdir_p( $cache_dir ) ) {
+                $temp = $thumbnail_path . '.' . wp_generate_password( 8, false ) . '.tmp';
+
+                if ( false !== @file_put_contents( $temp, $body ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+                    if ( $last_modified ) {
+                        @touch( $temp, $last_modified ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+                    }
+
+                    $saved = @rename( $temp, $thumbnail_path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+
+                    if ( ! $saved ) {
+                        @unlink( $temp ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+                    }
+                }
+            }
+
+            if ( $saved ) {
+                @unlink( $miss_path ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+                $this->preview_image_send( $thumbnail_path );
+            }
+
+            // The folder can't be written (full disk, file limit): still show the picture
+            $this->preview_image_send( '', $body, $content_type, $last_modified );
+
+        } catch ( \Throwable $e ) {
+            Helpers::debug_log( 'Preview image: ' . $e->getMessage() );
+
+            // Google could not be reached or took too long: say so briefly, and don't ask again for a moment
+            $this->preview_image_missing( $miss_path, false );
         }
+    }
+
+    /**
+     * Remember that a thumbnail could not be made, then answer.
+     *
+     * @param string $miss_path Marker file for this Drive file.
+     * @param bool   $gone      True when the file does not exist (kept for an hour); false when Google
+     *                          could not answer just now (kept for two minutes).
+     */
+    private function preview_image_missing( $miss_path, $gone ) {
+        $ttl    = $gone ? HOUR_IN_SECONDS : 2 * MINUTE_IN_SECONDS;
+        $status = $gone ? 404 : 503;
+
+        if ( wp_mkdir_p( dirname( $miss_path ) ) ) {
+            @file_put_contents( $miss_path, $status . ':' . ( time() + $ttl ), LOCK_EX ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+        }
+
+        $this->preview_image_error( $status, $gone ? 'File not found.' : 'Google Drive is busy. Please try again shortly.', $gone ? 600 : 120 );
+    }
+
+    private function preview_image_error( $status, $message, $max_age ) {
+        PreviewImage::error( $status, $message, $max_age );
+    }
+
+    private function preview_image_send( $path, $body = '', $content_type = '', $last_modified = 0 ) {
+        PreviewImage::send( $path, $body, $content_type, $last_modified );
     }
 
     public function handle_authorization() {
@@ -693,34 +775,48 @@ class Hooks {
 
             $account = $client->create_access_token();
 
-            if ( is_wp_error( $account ) ) { ?>
-                <script type="text/javascript">
-                    (function () {
-                        window.close();
-                    })();
-                </script>
-                <?php
-                exit();
+            if ( is_wp_error( $account ) ) {
+                $payload = [
+                    'status'  => 'error',
+                    'code'    => $account->get_error_code(),
+                    'message' => $account->get_error_message(),
+                ];
+            } else {
+                $payload = [
+                    'status'  => 'success',
+                    'scope'   => ! empty( $account['scope'] ) ? $account['scope'] : 'entire_drive',
+                    'account' => array_intersect_key( $account, array_flip( [ 'id', 'name', 'email', 'photo', 'storage', 'scope', 'lost', 'specific_folders' ] ) ),
+                ];
             }
-
-            $account_id = $account['id'] ?? '';
-            $scope_key  = ! empty( $account['scope'] ) ? $account['scope'] : 'entire_drive';
 
             ?>
 
             <script type="text/javascript">
                 (function () {
-                    const url = new URL(window.opener.parent.location.href);
+                    var payload = <?php echo wp_json_encode( $payload, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT ); ?>;
+                    var opener = window.opener;
 
-                    url.searchParams.set("account_id", '<?php echo esc_html( $account_id ); ?>');
-                    url.searchParams.set("scope", '<?php echo esc_html( $scope_key ); ?>');
+                    // The connect wizard is waiting: hand it the result.
+                    try {
+                        if (opener && typeof opener.igdConnectWizardResult === 'function') {
+                            opener.igdConnectWizardResult(payload);
+                            window.close();
+                            return;
+                        }
+                    } catch (e) {}
 
-                    window.opener.parent.location.href = url.toString();
+                    // Older screens: reload the opener as before.
+                    if (payload.status === 'success' && opener) {
+                        var url = new URL(opener.parent.location.href);
+                        url.searchParams.set('account_id', payload.account.id || '');
+                        url.searchParams.set('scope', payload.scope);
+                        opener.parent.location.href = url.toString();
+                    }
+
                     window.close();
                 })();
             </script>
             <?php
-
 
             exit();
         }
@@ -815,24 +911,21 @@ class Hooks {
             return $formatted_value;
         }
 
-        $heading = sprintf(
-                '<h3 style="margin-bottom: 15px;">%s</h3>',
-                sprintf(
+        $heading_text = sprintf(
                 // translators: %d: number of files
-                        _n(
-                                '%d file uploaded to Google Drive',
-                                '%d files uploaded to Google Drive',
-                                $file_count,
-                                'integrate-google-drive'
-                        ),
-                        $file_count
-                )
+                _n(
+                        '%d file uploaded to Google Drive',
+                        '%d files uploaded to Google Drive',
+                        $file_count,
+                        'integrate-google-drive'
+                ),
+                $file_count
         );
 
         // Render HTML
         ob_start();
 
-        echo esc_html( $heading );
+        echo '<h3 style="margin-bottom: 15px;">' . esc_html( $heading_text ) . '</h3>';
 
         foreach ( $uploaded_files as $file ) {
 

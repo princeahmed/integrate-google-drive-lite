@@ -11,6 +11,7 @@ class Divi {
 	public function __construct() {
 
 		add_action( 'divi_extensions_init', [ $this, 'initialize_extension' ] );
+		$this->initialize_divi_5_module();
 	}
 
 	public function initialize_extension() {
@@ -22,6 +23,15 @@ class Divi {
 		require_once plugin_dir_path( __FILE__ ) . 'includes/DiviExtension.php';
 	}
 
+	public function initialize_divi_5_module() {
+		$module_file = plugin_dir_path( __FILE__ ) . 'divi-5/GoogleDriveModules.php';
+
+		if ( file_exists( $module_file ) ) {
+			require_once $module_file;
+			GoogleDriveModules::instance();
+		}
+	}
+
 	public static function instance() {
 		if ( self::$instance === null ) {
 			self::$instance = new self();
@@ -31,4 +41,3 @@ class Divi {
 	}
 
 }
-

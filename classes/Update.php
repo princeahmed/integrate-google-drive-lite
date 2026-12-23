@@ -19,6 +19,7 @@ class Update {
 		'1.5.2',
 		'1.5.3',
 		'1.5.6',
+		'1.6.0',
 	);
 
 	/**
@@ -28,6 +29,45 @@ class Update {
 	 */
 	public function get_installed_version() {
 		return get_option( 'igd_version', 0 );
+	}
+
+	/** Versioned, bounded preservation of old grant records without changing URLs/expiry. */
+	public function preserve_download_grants() {
+		global $wpdb;
+		$key = 'igd_download_grants_migration_v1';
+		$state = get_option( $key, [ 'cursor' => 0, 'complete' => false ] );
+		if ( ! empty( $state['complete'] ) ) { return; }
+		$prefix = '_transient_igd_download_grant_';
+		$rows = $wpdb->get_results( $wpdb->prepare(
+			"SELECT option_id, option_name, option_value FROM {$wpdb->options} WHERE option_id > %d AND option_name LIKE %s ORDER BY option_id ASC LIMIT 100",
+			(int) $state['cursor'], $wpdb->esc_like( $prefix ) . '%'
+		), ARRAY_A );
+		if ( ! is_array( $rows ) || $wpdb->last_error ) {
+			error_log( '[IGD] Download grant preservation query failed; will retry.' );
+			return;
+		}
+		foreach ( $rows as $row ) {
+			$hash = substr( $row['option_name'], strlen( $prefix ) );
+			$grant = maybe_unserialize( $row['option_value'] );
+			if ( ! preg_match( '/^[a-f0-9]{64}$/D', $hash ) || ! is_array( $grant )
+				|| ! isset( $grant['id'], $grant['account'], $grant['folder'], $grant['expires'] )
+				|| ! is_string( $grant['id'] ) || ! is_string( $grant['account'] )
+				|| ! is_bool( $grant['folder'] ) || ! is_int( $grant['expires'] ) ) {
+				error_log( '[IGD] Invalid legacy download grant record; preservation paused.' );
+				return;
+			}
+			$target = 'igd_download_grant_' . $hash;
+			if ( ! add_option( $target, $grant, '', false ) && get_option( $target, false ) !== $grant ) {
+				error_log( '[IGD] Download grant preservation write failed; will retry.' );
+				return;
+			}
+			$state['cursor'] = (int) $row['option_id'];
+			if ( ! update_option( $key, $state, false ) && get_option( $key ) !== $state ) { return; }
+		}
+		if ( count( $rows ) < 100 ) {
+			$state['complete'] = true;
+			update_option( $key, $state, false );
+		}
 	}
 
 	/**
@@ -63,9 +103,21 @@ class Update {
 			}
 		}
 
+		$this->clear_builder_caches();
+
 		// Finalize by setting the version numbers after updates are complete
 		update_option( 'igd_version', IGD_VERSION );
 
+	}
+
+	/**
+	 * Elementor's element cache keeps rendered widget markup, including module markup made for one visitor
+	 * (nonces, upload contexts). Drop it so pages are rendered again with this version.
+	 */
+	private function clear_builder_caches() {
+		if ( did_action( 'elementor/loaded' ) || class_exists( '\Elementor\Plugin' ) ) {
+			delete_post_meta_by_key( '_elementor_element_cache' );
+		}
 	}
 
 	/**

@@ -21,8 +21,6 @@ class Download {
 	 */
 	public function __construct( $id, $account_id, $mimetype = false, $proxy = false, $ignore_limit = false ) {
 
-		do_action( 'igd_before_download_init', $id, $account_id, $ignore_limit );
-
 		// Get file data
 		try {
 			$file = App::instance( $account_id )->get_file_by_id( $id );
@@ -51,6 +49,8 @@ class Download {
 		$this->proxy      = $proxy;
 
 		$this->client = Client::instance( $account_id )->get_client();
+
+		do_action( 'igd_before_download_init', $this->file_id, $this->account_id, $ignore_limit );
 
 		// Insert download log
 		do_action( 'igd_insert_log', [
@@ -120,79 +120,116 @@ class Download {
 	}
 
 	private function download_stream() {
-		$filename = $this->file['name'];
-		$mimetype = isset( $this->file['mimeType'] ) ? $this->file['mimeType'] : 'application/octet-stream';
 
-		// Set headers to ensure proper file download behavior
-		header( 'Content-Type: ' . sanitize_mime_type( $mimetype ) );
-		header( 'Content-Disposition: attachment; filename="' . rawurlencode( $filename ) . '"' );
-		header( 'Content-Transfer-Encoding: binary' );
-		header( 'Cache-Control: must-revalidate, post-check=0, pre-check=0' );
-		header( 'Pragma: public' );
-		header( 'Accept-Ranges: bytes' );
+		@set_time_limit( 0 );
+		@ini_set( 'max_execution_time', 0 );
+		@ini_set( 'zlib.output_compression', 'Off' );
+		@session_write_close();
 
-		// Disable gzip compression
+		while ( ob_get_level() ) {
+			ob_end_clean();
+		}
+
 		if ( function_exists( 'apache_setenv' ) ) {
 			@apache_setenv( 'no-gzip', 1 );
 		}
-		@ini_set( 'zlib.output_compression', 'Off' );
-		@session_write_close();
-		wp_ob_end_flush_all();
 
-		// Get access token and file URL
-		$access_token = json_decode( $this->client->getAccessToken() )->access_token;
-		$file_url     = $this->get_api_url();
+		$file_name = sanitize_file_name( $this->file['name'] ?? 'download' );
+		$mime_type = ! empty( $this->file['mimeType'] )
+			? sanitize_mime_type( $this->file['mimeType'] )
+			: 'application/octet-stream';
 
-		// Check for HTTP Range requests to support resumable downloads
-		$range   = isset( $_SERVER['HTTP_RANGE'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_RANGE'] ) ) : null;
-		$headers = 'Authorization: Bearer ' . sanitize_text_field( $access_token ) . "\r\n";
+		$file_size = ! empty( $this->file['size'] )
+			? (int) $this->file['size']
+			: 0;
 
-		if ( $range ) {
+		$range = isset( $_SERVER['HTTP_RANGE'] )
+			? sanitize_text_field( wp_unslash( $_SERVER['HTTP_RANGE'] ) )
+			: '';
+
+		// 🔹 Get access token
+		$token_data   = json_decode( $this->client->getAccessToken(), true );
+		$access_token = $token_data['access_token'] ?? '';
+
+		if ( empty( $access_token ) ) {
+			wp_die( esc_html__( 'Authentication failed.', 'integrate-google-drive' ) );
+		}
+
+		$file_url = esc_url_raw( $this->get_api_url() );
+
+		// ✅ SEND HEADERS FIRST (so browser shows dialog immediately)
+		header( 'Content-Type: ' . $mime_type );
+		header( 'Content-Disposition: attachment; filename="' . rawurlencode( $file_name ) . '"' );
+		header( 'Content-Transfer-Encoding: binary' );
+		header( 'Cache-Control: no-cache' );
+		header( 'Pragma: public' );
+		header( 'Accept-Ranges: bytes' );
+		header( 'X-Accel-Buffering: no' );
+
+		if ( ! empty( $range ) && $file_size > 0 ) {
 			header( 'HTTP/1.1 206 Partial Content' );
-			header( 'Content-Range: bytes ' . str_replace( 'bytes=', '', $range ) . '/' . intval( $this->file['size'] ) );
-			$headers .= 'Range: ' . $range . "\r\n";
+			header( 'Content-Range: bytes ' . str_replace( 'bytes=', '', $range ) . '/' . $file_size );
 		} else {
 			header( 'HTTP/1.1 200 OK' );
+			if ( $file_size > 0 ) {
+				header( 'Content-Length: ' . $file_size );
+			}
 		}
 
-		// Create stream context
-		$opts    = [
-			'http' => [
-				'method' => 'GET',
-				'header' => $headers,
-			],
-		];
-		$context = stream_context_create( $opts );
-		$handle  = fopen( $file_url, 'rb', false, $context );
-
-		if ( $handle === false ) {
-			wp_die( esc_html__( 'Error: Unable to fetch file. Please check your Google Drive permissions.', 'integrate-google-drive' ) );
-		}
-
-		// Read the first chunk to check if it's an HTML response (authentication error)
-		$first_chunk = fread( $handle, 1024 );
-		if ( stripos( $first_chunk, '<html' ) !== false ) {
-			fclose( $handle );
-			wp_die( esc_html__( 'Error: Unable to download file. Authentication required or file access denied.', 'integrate-google-drive' ) );
-		}
-
-		echo wp_kses_post( $first_chunk );
 		flush();
 
-		// Continue streaming in chunks
-		$chunk_size = 1024 * 1024 * 10; // 10MB chunks
-		while ( ! feof( $handle ) ) {
-			echo wp_kses_post( fread( $handle, $chunk_size ) );
-			flush();
-			Helpers::server_throttle();
+		// 🔥 TRUE PASSTHROUGH STREAMING
+		$ch = curl_init( $file_url );
+
+		$headers = [
+			'Authorization: Bearer ' . $access_token,
+			'Accept: */*',
+		];
+
+		if ( ! empty( $this->file['resourceKey'] ) ) {
+			$headers[] = 'X-Goog-Drive-Resource-Keys: ' . sanitize_text_field( $this->file['id'] . '/' . $this->file['resourceKey'] );
 		}
 
-		fclose( $handle );
+		curl_setopt( $ch, CURLOPT_HTTPHEADER, $headers );
+
+		if ( ! empty( $range ) ) {
+			$headers[] = 'Range: ' . $range;
+			curl_setopt( $ch, CURLOPT_HTTPHEADER, $headers );
+		}
+
+		curl_setopt( $ch, CURLOPT_RETURNTRANSFER, false );
+		curl_setopt( $ch, CURLOPT_FOLLOWLOCATION, true );
+		curl_setopt( $ch, CURLOPT_TIMEOUT, 0 );
+
+		curl_setopt( $ch, CURLOPT_WRITEFUNCTION, function ( $ch, $data ) {
+			echo $data;
+			flush();
+			Helpers::server_throttle();
+			return strlen( $data );
+		} );
+
+		curl_exec( $ch );
+
+		if ( curl_errno( $ch ) ) {
+			// Freed automatically since PHP 8.0; the call is deprecated in PHP 8.5
+			if ( PHP_VERSION_ID < 80000 ) {
+				curl_close( $ch );
+			}
+			exit;
+		}
+
+		// Freed automatically since PHP 8.0; the call is deprecated in PHP 8.5
+		if ( PHP_VERSION_ID < 80000 ) {
+			curl_close( $ch );
+		}
+		exit;
 	}
 
 	public function export_content() {
 		// Stop WP from buffering
-		wp_ob_end_flush_all();
+		while ( ob_get_level() ) {
+			ob_end_clean();
+		}
 
 		$export_link = $this->get_export_url();
 
@@ -228,7 +265,7 @@ class Download {
 			}
 		}
 
-		echo wp_kses_post( $httpRequest->getResponseBody() );
+		echo $httpRequest->getResponseBody();
 	}
 
 	public function get_api_url() {
@@ -242,10 +279,10 @@ class Download {
 	public function get_content_url() {
 
 		if ( ! $this->mimetype && ! empty( $this->file['webContentLink'] ) ) {
-			return $this->file['webContentLink'] . '&userIp=' . rawurlencode( Helpers::get_user_ip() );
+			return $this->file['webContentLink'] . '&userIp=' . rawurlencode( Request::get_user_ip() );
 		}
 
-		return $this->get_export_url() . '&userIp=' . rawurlencode( Helpers::get_user_ip() );
+		return $this->get_export_url() . '&userIp=' . rawurlencode( Request::get_user_ip() );
 
 	}
 
@@ -260,6 +297,10 @@ class Download {
 	public function set_download_method() {
 
 		if ( $this->proxy ) {
+			return $this->download_method = 'proxy';
+		}
+
+		if ( is_ssl() ) {
 			return $this->download_method = 'proxy';
 		}
 

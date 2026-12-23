@@ -101,9 +101,9 @@ $selected_files = array_slice( $selected, 0, 20 );
 			<?php
 
 			if ( ! $selection ) {
-				echo esc_html__( 'New Proof Submission', 'integrate-google-drive' );
+				echo esc_html__( 'New client review', 'integrate-google-drive' );
 			} else {
-				echo esc_html__( 'Proof Submission Updated', 'integrate-google-drive' );
+				echo esc_html__( 'Client review updated', 'integrate-google-drive' );
 			}
 
 			?>
@@ -130,9 +130,9 @@ $selected_files = array_slice( $selected, 0, 20 );
             <?php
 
 			if ( ! $selection ) {
-				esc_html_e( ' has submitted a new proofing for review', 'integrate-google-drive' );
+				esc_html_e( ' sent their picks for review', 'integrate-google-drive' );
 			} else {
-				esc_html_e( ' has updated proofing', 'integrate-google-drive' );
+				esc_html_e( ' updated their picks', 'integrate-google-drive' );
 			}
 
 			?>
@@ -142,7 +142,7 @@ $selected_files = array_slice( $selected, 0, 20 );
 		<?php if ( $shortcode_title ) : ?>
             <p>
 				<?php esc_html_e( 'Module:', 'integrate-google-drive' ); ?>
-                <a href="<?php echo esc_url( admin_url( "admin.php?page=integrate-google-drive-shortcode-builder&id=$shortcode_id" ) ); ?>">
+                <a href="<?php echo esc_url( admin_url( "admin.php?page=integrate-google-drive-modules&id=$shortcode_id" ) ); ?>">
 					<?php echo esc_html( $shortcode_title ); ?>
                 </a>
             </p>
@@ -206,17 +206,13 @@ $selected_files = array_slice( $selected, 0, 20 );
 
         <div style="text-align: center">
 			<?php if ( $selection_id ) : ?>
-                <a href="<?php echo esc_url( add_query_arg( 'selection_id', $selection_id, admin_url( 'admin.php?page=integrate-google-drive-proofing-submissions' ) ) ); ?>"
+                <a href="<?php echo esc_url( add_query_arg( 'selection_id', $selection_id, admin_url( 'admin.php?page=integrate-google-drive-client-reviews' ) ) ); ?>"
                    class="cta-button" style="background-color: #999999;">
 					<?php esc_html_e( 'View All Files', 'integrate-google-drive' ); ?>
                 </a>
 			<?php endif; ?>
 
-            <a href="<?php echo esc_url( add_query_arg( [
-				'action'       => 'igd_proof_download',
-				'selection_id' => $selection_id,
-				'nonce'        => wp_create_nonce( 'igd_proof_download' ),
-			], admin_url( 'admin-ajax.php' ) ) ); ?>" class="cta-button">
+            <a href="<?php echo esc_url( \IGD\Proofing::csv_link( $selection_id ) ); ?>" class="cta-button">
 				<?php esc_html_e( 'Download CSV', 'integrate-google-drive' ); ?>
             </a>
         </div>

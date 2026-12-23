@@ -95,7 +95,7 @@ $primary_color = Helpers::get_settings( 'primaryColor', '#3C82F6' );
 
 								<?php if ( ! empty( $file['description'] ) ) { ?>
                                     <p style="margin: 3px 0 0 0; color: #999999;font-size:14px;">
-                                        Description: <?php esc_html_e( $file['description'] ); ?></p>
+                                        Description: <?php echo esc_html( $file['description'] ); ?></p>
 								<?php } ?>
                             </a>
                         </td>

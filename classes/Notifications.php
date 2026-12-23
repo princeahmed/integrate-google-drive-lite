@@ -23,92 +23,91 @@ class Notifications {
     }
 
     public function process_view_download_notification() {
-        $file_id = ! empty( $_POST['id'] ) ? sanitize_text_field( $_POST['id'] ) : '';
-
-        if ( empty( $file_id ) ) {
-            wp_send_json_error();
-        }
-
-        $account_id = ! empty( $_POST['accountId'] ) ? sanitize_text_field( $_POST['accountId'] ) : '';
-        $file       = App::instance( $account_id )->get_file_by_id( $file_id );
-
-        if ( ! $file ) {
-            wp_send_json_error();
-        }
-
-        $this->files = [ $file ];
-
-        $type       = ! empty( $_POST['type'] ) ? sanitize_text_field( $_POST['type'] ) : '';
-        $this->type = $type;
-
-        $notification_email             = ! empty( $_POST['notificationEmail'] ) ? trim( strip_tags( ( $_POST['notificationEmail'] ) ) ) : '%admin_email%';
-        $skip_current_user_notification = ! empty( $_POST['skipCurrentUserNotification'] ) ? filter_var( $_POST['skipCurrentUserNotification'], FILTER_VALIDATE_BOOLEAN ) : '';
-
-        $this->notifications = [
-                'notificationEmail'           => $notification_email,
-                'skipCurrentUserNotification' => $skip_current_user_notification
-        ];
-
-        $this->process_notification( true );
-
+        // Normalize the legacy single-file entry point before the shared guard.
+        $_POST['files'] = [ [ 'id' => $_POST['id'] ?? '', 'accountId' => $_POST['accountId'] ?? '' ] ];
+        $this->process_notification();
     }
 
-    public function process_notification( $is_direct = false ) {
-
-        // Sanitize inputs if not a direct notification
-        if ( ! $is_direct ) {
-            $this->sanitize_inputs();
+    public function process_notification() {
+        Ajax::instance()->check_nonce();
+        $this->sanitize_inputs();
+        if ( $this->is_duplicate_request() ) {
+            wp_send_json_success( [ 'message' => 'Duplicate prevented.' ] );
         }
-
-        // Ensure required fields are not empty
-        if ( empty( $this->files ) || empty( $this->type ) || empty( $this->notifications ) ) {
-            wp_send_json_error( [ 'message' => 'Required inputs are missing.' ] );
-
-            return; // Exit to prevent further execution
-        }
-
-        // Retrieve recipient email address
-        $recipients = $this->get_recipients( $this->notifications, $this->files );
-
-        // Determine primary recipient (fallback to admin email if none found)
+        if ( empty( $this->files ) || empty( $this->notifications ) ) { Access::deny(); }
+        $recipients = self::get_recipients( $this->notifications, $this->files );
         $primary_recipient = $recipients[0] ?? get_bloginfo( 'admin_email' );
-
-        // Extract BCC recipients (exclude the primary recipient)
-        $bcc_recipients = array_slice( $recipients, 1 );
-        $bcc            = ! empty( $bcc_recipients ) ? implode( ',', $bcc_recipients ) : '';
-
-        // Construct email subject
+        $headers = [ 'Content-Type: text/html; charset=UTF-8',
+            'From: ' . sprintf( '%s <%s>', get_bloginfo( 'name' ), get_bloginfo( 'admin_email' ) ) ];
+        if ( count( $recipients ) > 1 ) { $headers[] = 'Bcc: ' . implode( ',', array_slice( $recipients, 1 ) ); }
         $subject = sprintf( '%s | %s', get_bloginfo(), $this->construct_subject() );
-
-        // Prepare the email message
-        $message = $this->prepare_message();
-
-        // Set up email headers
-        $headers = [
-                'Content-Type: text/html; charset=UTF-8',
-                'From: ' . sprintf( '%s <%s>', get_bloginfo( 'name' ), get_bloginfo( 'admin_email' ) )
-        ];
-
-        // Include BCC header if there are BCC recipients
-        if ( ! empty( $bcc ) ) {
-            $headers[] = 'Bcc: ' . $bcc;
-        }
-
-        // Send the email
-        if ( $this->send_email( $primary_recipient, $subject, $message, $headers ) ) {
+        if ( $this->send_email( $primary_recipient, $subject, $this->prepare_message(), $headers ) ) {
             wp_send_json_success( [ 'message' => 'Notification sent successfully.' ] );
-        } else {
-            wp_send_json_error( [ 'message' => 'Failed to send notification.' ] );
         }
+        wp_send_json_error( [ 'message' => 'Failed to send notification.' ] );
+    }
+
+    private static function deletion_key( $access, $id, $account ) {
+        return 'igd_deleted_notice_' . hash( 'sha256', wp_json_encode( [ get_current_user_id(), $access->context(), $account, $id ] ) );
+    }
+
+    /** Keep trusted pre-deletion metadata for the browser's subsequent notification request. */
+    public static function record_deletions( $access, $files ) {
+        foreach ( $files as $file ) {
+            set_transient( self::deletion_key( $access, $file['id'], $file['accountId'] ), $file, 5 * MINUTE_IN_SECONDS );
+        }
+    }
+
+    private function is_duplicate_request() {
+
+        $file_ids = array_map(function($file) {
+            return $file['id'] ?? '';
+        }, $this->files);
+
+        $key = 'igd_notify_' . md5( wp_json_encode([
+                        $file_ids,
+                        $this->type,
+                        get_current_user_id()
+                ]) );
+
+        // Use object cache if available (atomic)
+        if ( wp_cache_get( $key, 'igd' ) ) {
+            return true;
+        }
+
+        wp_cache_set( $key, 1, 'igd', 30 );
+
+        return false;
     }
 
     private function sanitize_inputs() {
-        $files         = ! empty( $_POST['files'] ) ? Helpers::sanitize_array( $_POST['files'] ) : [];
-        $type          = ! empty( $_POST['type'] ) ? sanitize_text_field( $_POST['type'] ) : '';
-        $notifications = ! empty( $_POST['notifications'] ) ? Helpers::sanitize_array( $_POST['notifications'] ) : [];
-
-        $this->files         = $files;
-        $this->type          = $type;
+        $type = $_POST['type'] ?? '';
+        $operations = [ 'upload' => 'upload', 'delete' => 'delete_files', 'search' => 'search_files',
+            'play' => 'preview', 'view' => 'preview', 'download' => 'download' ];
+        if ( ! is_string( $type ) || ! isset( $operations[$type] ) ) { Access::deny(); }
+        $access = Access::authorize( $operations[$type] );
+        $config = $access->config();
+        $notifications = $config['notifications'] ?? [];
+        if ( empty( $notifications[$type . 'Notification'] ) ) { Access::deny(); }
+        $posted = $_POST['files'] ?? [];
+        if ( ! is_array( $posted ) || ! $posted ) { Access::deny(); }
+        $files = [];
+        foreach ( $posted as $file ) {
+            if ( ! is_array( $file ) ) { Access::deny(); }
+            $account = $access->account( $file['accountId'] ?? '' );
+            $id = Access::id( $file['id'] ?? '' );
+            if ( 'delete' === $type ) {
+                $key = self::deletion_key( $access, $id, $account );
+                $trusted = get_transient( $key );
+                if ( ! $trusted ) { Access::deny(); }
+                delete_transient( $key );
+                $files[] = $trusted;
+            } else {
+                $files[] = $access->file( $id, $account );
+            }
+        }
+        $this->files = $files;
+        $this->type = $type;
         $this->notifications = $notifications;
     }
 
@@ -163,53 +162,61 @@ class Notifications {
     }
 
     public static function get_linked_user_emails( $files ) {
-        $linked_emails     = [];
-        $uniqueParents     = [];
-        $uniqueParentFiles = [];
-
+        $linked_emails = [];
+        $targets = [];
         foreach ( $files as $file ) {
-            if ( ! empty( $file['parents'][0] ) ) {
-                $parent = $file['parents'][0];
-                if ( ! isset( $uniqueParents[ $parent ] ) ) {
-                    $uniqueParents[ $parent ] = true;
-                    $uniqueParentFiles[]      = $file;
+            if ( empty( $file['id'] ) || empty( $file['accountId'] ) ) { continue; }
+            $account = (string) $file['accountId'];
+            $targets[$account] = ( $targets[$account] ?? [] ) + self::notification_folder_ids( $file );
+        }
+        if ( ! $targets ) { return []; }
+        $linked_users = get_users( [ 'meta_key' => 'igd_folders', 'meta_compare' => 'EXISTS' ] );
+        foreach ( $linked_users as $linked_user ) {
+            $folders = maybe_unserialize( get_user_meta( $linked_user->ID, 'igd_folders', true ) );
+            foreach ( is_array( $folders ) ? $folders : [] as $folder ) {
+                if ( ! is_array( $folder ) || ! is_scalar( $folder['id'] ?? null )
+                     || ! is_scalar( $folder['accountId'] ?? null ) ) { continue; }
+                if ( isset( $targets[(string) $folder['accountId']][(string) $folder['id']] ) ) {
+                    $linked_emails[] = $linked_user->user_email;
+                    break;
                 }
             }
         }
-
-        foreach ( $uniqueParentFiles as $file ) {
-            $parent_folders = Helpers::get_all_parent_folders( $file );
-
-            $linked_users = get_users( [
-                    'meta_key'     => 'igd_folders',
-                    'meta_compare' => 'EXISTS',
-            ] );
-
-            foreach ( $linked_users as $linked_user ) {
-                $folders = maybe_unserialize( get_user_meta( $linked_user->ID, 'igd_folders', true ) );
-
-                if ( is_array( $folders ) ) {
-                    foreach ( $folders as $folder ) {
-                        if ( $folder['id'] === $file['id'] || self::is_parent_folder_assigned( $folder, $parent_folders ) ) {
-                            $linked_emails[] = $linked_user->user_email;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        return $linked_emails;
+        return array_values( array_unique( $linked_emails ) );
     }
 
-    private static function is_parent_folder_assigned( $folder, $parent_folders ) {
-        foreach ( $parent_folders as $parent_folder ) {
-            if ( $folder['id'] === $parent_folder['id'] ) {
-                return true;
-            }
+    /** Internal recipient lookup for trusted files; never expands the request's authorized roots. */
+    private static function notification_folder_ids( $file ) {
+        $account = (string) $file['accountId'];
+        $ids = [ (string) $file['id'] => true ];
+        $parents = $file['parents'] ?? [];
+        $access = Access::$current;
+        if ( $access ) {
+            // Browser-facing metadata hides ancestors above module roots. Notifications
+            // must still match saved assignments there, using server metadata only.
+            $item = $access->metadata( $file['id'], $account );
+            if ( $item ) { $parents = $item->getParents() ?: $parents; }
         }
-
-        return false;
+        $visited = $ids;
+        for ( $reads = 0; $parents && $reads < 100; ) {
+            $id = array_pop( $parents );
+            if ( ! is_string( $id ) || isset( $visited[$id] ) ) { continue; }
+            $visited[$id] = true;
+            ++$reads;
+            if ( $access ) {
+                $parent = $access->metadata( $id, $account );
+                if ( ! $parent || $parent->getTrashed()
+                     || 'application/vnd.google-apps.folder' !== $parent->getMimeType() ) { continue; }
+                $next = $parent->getParents() ?: [];
+            } else {
+                $parent = App::instance( $account )->get_file_by_id( $id );
+                if ( ! $parent || ! Helpers::is_dir( $parent ) ) { continue; }
+                $next = $parent['parents'] ?? [];
+            }
+            $ids[$id] = true;
+            $parents = array_merge( $parents, $next );
+        }
+        return $ids;
     }
 
     private function get_user_name() {

@@ -54,6 +54,17 @@ class DiviExtension extends \DiviExtension {
 	}
 
 	public function enqueue_builder_scripts() {
+		if ( function_exists( 'et_theme_builder_enqueue_scripts' ) ) {
+			et_theme_builder_enqueue_scripts(); //fix the scripts issue
+		}
+
+		if ( ! wp_script_is( 'igd-frontend', 'registered' ) ) {
+			Enqueue::instance()->frontend_scripts();
+		}
+
+		wp_enqueue_style( 'igd-frontend' );
+		wp_enqueue_script( 'igd-frontend' );
+
 		if ( ! wp_script_is( 'igd-admin', 'registered' ) ) {
 			Enqueue::instance()->admin_scripts( '', false );
 		}

@@ -2,6 +2,8 @@
 
 namespace IGD\Integrations;
 
+use IGD\Enqueue;
+
 defined( 'ABSPATH' ) || exit();
 
 class TinyMCE {
@@ -11,8 +13,8 @@ class TinyMCE {
 	protected static $instance = null;
 
 	public function __construct() {
-		add_filter( 'mce_buttons', [ $this, 'add_buttons' ] );
 		add_filter( 'mce_external_plugins', [ $this, 'add_plugins' ] );
+		add_filter( 'mce_buttons', [ $this, 'add_buttons' ] );
 		add_filter( 'mce_css', [ $this, 'enqueue_css' ] );
 
 		// add media button
@@ -44,6 +46,8 @@ class TinyMCE {
 	}
 
 	public function add_plugins( $plugins ) {
+		Enqueue::instance()->admin_scripts( '', false );
+
 		$plugins['igd_tinymce_js'] = IGD_ASSETS . '/js/classic-editor.js';
 
 		return $plugins;

@@ -16,6 +16,7 @@
 
     if (parsedData) {
     shortcodeData = _.extend({}, shortcodeData, parsedData);
+    shortcodeData.id = parseInt(id, 10);
 
     shortcodeData.filters = _.omit({
     allowExtensions: parsedData.allowExtensions,

@@ -96,7 +96,12 @@ class Permissions {
 			}
 		}
 
-		// Check if the shared file
+		// Check if the shared file (a recent "not public" answer is remembered for a few minutes)
+		$miss_key = 'igd_not_public_' . md5( ( $file['id'] ?? '' ) . '|' . $permission_type . '|' . $permission_domain );
+		if ( in_array( 'reader', $permission_role ) && ! $force_update && get_transient( $miss_key ) ) {
+			return false;
+		}
+
 		if ( in_array( 'reader', $permission_role ) ) {
 			$check_url = 'https://drive.google.com/file/d/' . $file['id'] . '/view';
 
@@ -107,8 +112,10 @@ class Permissions {
 			$request = new \IGDGoogle_Http_Request( $check_url, 'GET' );
 			$this->app->client->getIo()->setOptions( [ CURLOPT_FOLLOWLOCATION => 0 ] );
 			$httpRequest = $this->app->client->getIo()->makeRequest( $request );
-			curl_close( $this->app->client->getIo()->getHandler() );
-
+			// Freed automatically since PHP 8.0; the call is deprecated in PHP 8.5
+			if ( PHP_VERSION_ID < 80000 ) {
+				curl_close( $this->app->client->getIo()->getHandler() );
+			}
 			if ( 200 == $httpRequest->getResponseHttpCode() ) {
 				$users['anyoneWithLink'] = [
 					'domain' => $permission_domain,
@@ -120,6 +127,8 @@ class Permissions {
 
 				return true;
 			}
+
+			set_transient( $miss_key, 1, 5 * MINUTE_IN_SECONDS );
 		}
 
 		return false;
@@ -219,12 +228,17 @@ class Permissions {
 
 	}
 
+	private static $instances = [];
+
 	public static function instance( $account_id = null ) {
-		if ( null === self::$instance ) {
-			self::$instance = new self( $account_id );
+		// One instance per account: the first account used must not answer for the others
+		$key = $account_id ?: '_active';
+
+		if ( ! isset( self::$instances[ $key ] ) ) {
+			self::$instances[ $key ] = new self( $account_id );
 		}
 
-		return self::$instance;
+		return self::$instances[ $key ];
 	}
 
 }

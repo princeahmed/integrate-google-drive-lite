@@ -2,10 +2,8 @@
 
 namespace IGD\Integrations;
 
-use IGD\App;
-use IGD\Helpers;
 use IGD\Shortcode;
-use IGD\Uploader;
+use IGD\FormUploads;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -32,160 +30,35 @@ class CF7 {
     public function may_create_entry_folder( $contact_form ) {
         $submission = \WPCF7_Submission::get_instance();
 
-        if ( $submission ) {
-            $posted_data = $submission->get_posted_data();
-
-            $igd_fields = [];
-            foreach ( $posted_data as $key => $value ) {
-                // Skip the special mail tags (e.g., _wpcf7, _wpcf7_version, etc.)
-                if ( strpos( $key, '_wpcf7' ) === 0 ) {
-                    continue;
-                }
-
-                // Check if the field is an IGD field
-                if ( strpos( $key, 'google_drive-' ) === 0 ) {
-                    $igd_fields[ $key ] = $value;
-                }
-            }
-
-            if ( ! empty( $igd_fields ) ) {
-                foreach ( $igd_fields as $key => $value ) {
-
-                    if ( empty( $value ) ) {
-                        continue;
-                    }
-
-                    $files = [];
-
-                    // Fetch file ids from the value text
-                    preg_match_all( '/file\/d\/(.*?)\/view/', $value, $matches );
-
-                    $file_ids = $matches[1];
-
-                    if ( empty( $file_ids ) ) {
-                        continue;
-                    }
-
-                    foreach ( $file_ids as $file_id ) {
-                        $files[] = App::instance()->get_file_by_id( $file_id );
-                    }
-
-                    if ( empty( $files ) ) {
-                        continue;
-                    }
-
-                    $option = $contact_form->scan_form_tags( [ 'name' => $key ] )[0]['options'][0];
-
-                    $module_id   = str_replace( 'module_id:', '', $option );
-                    $module_data = Shortcode::instance()->get_shortcode_data( $module_id, true );
-
-                    $tag_data = [
-                            'form' => [
-                                    'form_title' => $contact_form->title(),
-                                    'form_id'    => $contact_form->id(),
-                            ]
-                    ];
-
-                    // Rename files
-                    $file_name_template = ! empty( $module_data['uploadFileName'] ) ? $module_data['uploadFileName'] : '%file_name%%file_extension%';
-
-                    // Check if the file name template contains dynamic tags
-                    if ( Helpers::contains_tags( 'field', $file_name_template ) ) {
-
-                        // Get dynamic tags by filtering the form data
-                        $extra_tags = $this->handle_form_field_tags( $file_name_template, $posted_data );
-
-                        $rename_files = [];
-                        foreach ( $files as $file ) {
-                            // We will rename the file name
-                            $tag_data['name'] = $file['name'];
-
-                            $name = Helpers::replace_template_tags( $tag_data, $extra_tags );
-
-                            $rename_files[] = [
-                                    'id'   => $file['id'],
-                                    'name' => $name,
-                            ];
-                        }
-
-                        if ( ! empty( $rename_files ) ) {
-                            App::instance()->rename_files( $rename_files );
-                        }
-
-                    }
-
-                    // Create Entry Folder
-                    $create_entry_folder   = ! empty( $module_data['createEntryFolders'] );
-                    $create_private_folder = ! empty( $module_data['createPrivateFolder'] );
-
-                    if ( ! $create_entry_folder && ! $create_private_folder ) {
-                        continue;
-                    }
-
-                    $entry_folder_name_template = ! empty( $module_data['entryFolderNameTemplate'] ) ? $module_data['entryFolderNameTemplate'] : 'Form Entry - %form_title%';
-
-                    $user_id = ! empty( $_POST['_user_id'] ) ? intval( $_POST['_user_id'] ) : null;
-                    if ( Helpers::contains_tags( 'user', $entry_folder_name_template ) ) {
-
-                        if ( $user_id ) {
-                            $tag_data['user'] = get_userdata( $user_id );
-                        }
-                    }
-
-                    if ( Helpers::contains_tags( 'post', $entry_folder_name_template ) ) {
-                        $referrer = wp_get_referer();
-
-                        if ( ! empty( $referrer ) ) {
-                            $post_id = url_to_postid( $referrer );
-                            if ( ! empty( $post_id ) ) {
-                                $tag_data['post'] = get_post( $post_id );
-                                if ( $tag_data['post']->post_type == 'product' ) {
-                                    $tag_data['wc_product'] = wc_get_product( $post_id );
-                                }
-                            }
-                        }
-                    }
-
-                    // Dynamic tags
-                    $extra_tags = [];
-                    if ( Helpers::contains_tags( 'field', $entry_folder_name_template ) ) {
-                        $extra_tags = $this->handle_form_field_tags( $entry_folder_name_template, $posted_data );
-                    }
-
-                    $tag_data['name'] = $entry_folder_name_template;
-                    $folder_name      = Helpers::replace_template_tags( $tag_data, $extra_tags );
-
-                    Uploader::instance()->create_entry_folder_and_move( $files, $folder_name, $module_data );
-                }
-
-            }
-        }
-    }
-
-    private function handle_form_field_tags( $name_template, $formData ) {
-        $extra_tags = [];
-
-        // get %field_{key}% from the file name template
-        preg_match_all( '/%field_([^%]+)%/', $name_template, $matches );
-        $field_keys = $matches[1];
-
-        if ( ! empty( $field_keys ) ) {
-            foreach ( $formData as $field_key => $field_value ) {
-                if ( ! in_array( $field_key, $field_keys ) ) {
-                    continue;
-                }
-
-                // Handle array values, such as checkboxes
-                if ( is_array( $field_value ) ) {
-                    $field_value = implode( ', ', $field_value );
-                }
-
-                $extra_tags[ '%field_' . $field_key . '%' ] = $field_value;
-            }
-
+        if ( ! $submission ) {
+            return;
         }
 
-        return $extra_tags;
+        $posted_data = $submission->get_posted_data();
+
+        foreach ( $posted_data as $key => $value ) {
+            if ( 0 !== strpos( $key, 'google_drive-' ) || empty( $value ) ) {
+                continue;
+            }
+
+            $tag       = $contact_form->scan_form_tags( [ 'name' => $key ] )[0] ?? null;
+            $option    = $tag['options'][0] ?? '';
+            $module_id = (int) str_replace( 'module_id:', '', $option );
+
+            $files = FormUploads::claim( $value, $module_id );
+
+            if ( empty( $files ) ) {
+                continue;
+            }
+
+            FormUploads::process( $files, $module_id, [
+                    'form_title'  => $contact_form->title(),
+                    'form_id'     => $contact_form->id(),
+                    'fields'      => $posted_data,
+                    'tag_prefix'  => 'field_',
+                    'folder_name' => 'Form Entry - %form_title%',
+            ] );
+        }
     }
 
     public function validate_field( $result, $tag ) {
@@ -205,26 +78,14 @@ class CF7 {
                 $result->invalidate( $tag, __( 'This field is required.', 'integrate-google-drive' ) );
             }
 
-            // Min File Uploads
-            $option = $tag->options[0];
+            // Minimum number of files
+            $option    = $tag->options[0] ?? '';
+            $module_id = (int) str_replace( 'module_id:', '', $option );
+            $error     = FormUploads::min_files_error( $module_id, count( FormUploads::ids_from_value( $value ) ) );
 
-            $module_id   = str_replace( 'module_id:', '', $option );
-            $module_data = Shortcode::instance()->get_shortcode_data( $module_id );
-
-            $min_file_uploads = ! empty( $module_data['minFiles'] ) ? $module_data['minFiles'] : 0;
-
-            if ( $min_file_uploads > 0 ) {
-                $files = explode( ' ),', $value );
-
-                if ( empty( $files ) || count( $files ) < $min_file_uploads ) {
-                    /* translators: %d: minimum file uploads */
-                    $message = sprintf( __( 'Please upload at least %d files.', 'integrate-google-drive' ), $min_file_uploads );
-
-                    $result->invalidate( $tag, $message );
-                }
+            if ( $error ) {
+                $result->invalidate( $tag, $error );
             }
-
-
         }
 
         // Return the result object after validation
@@ -283,7 +144,6 @@ class CF7 {
         $return = '<div class="wpcf7-form-control-wrap" data-name="' . esc_attr( $tag->name ) . '">';
         $return .= Shortcode::instance()->render_shortcode( [], $data );
         $return .= "<input " . $atts . " />";
-        $return .= "<input type='hidden' name='_user_id' value='" . get_current_user_id() . "' />";
         $return .= $validation_error;
         $return .= '</div>';
 
@@ -465,27 +325,11 @@ class CF7 {
     }
 
     public function get_select_field( $id ) {
-        $shortcodes = Shortcode::get_shortcodes();
-
-        $shortcodes = array_filter( $shortcodes, function ( $shortcode ) {
-            return 'browser' === $shortcode['type'] || 'uploader' === $shortcode['type'];
-        } );
-
-        $options = "<option value=''>" . esc_html__( 'Select Module', 'integrate-google-drive' ) . "</option>";
-
-        if ( ! empty( $shortcodes ) ) {
-            foreach ( $shortcodes as $shortcode ) {
-                $options .= sprintf(
-                        "<option value='%s'>%s</option>",
-                        esc_attr( $shortcode['id'] ),
-                        esc_html( $shortcode['title'] )
-                );
-            }
-        }
+        $options = FormUploads::module_options_html();
 
         return sprintf(
                 '<select data-tag-part="option" data-tag-option="module_id:" name="module_id" class="option oneline" id="%s">%s</select>',
-                $id,
+                esc_attr( $id ),
                 $options
         );
 

@@ -30,6 +30,9 @@ class Integrations {
 
 		add_filter( 'igd_should_enqueue_admin_scripts', [ $this, 'maybe_enqueue_admin_scripts' ], 10, 2 );
 
+		// Tell the Integrations settings which plugins/themes are actually installed
+		add_filter( 'igd_localize_data', [ $this, 'localize_availability' ], 10, 2 );
+
 		// Classic editor
 		if ( $this->is_active( 'classic-editor' ) ) {
 			TinyMCE::instance();
@@ -48,43 +51,15 @@ class Integrations {
 		// Media Library Integration
 		if ( $this->is_active( 'media-library' ) ) {
 			MediaLibrary::instance();
-		} elseif ( ! empty( Helpers::get_settings( 'mediaLibraryFolders', [] ) ) ) {
-
-			add_filter( 'pre_get_posts', function ( $query ) {
-
-				// Check if we are performing a WooCommerce import to avoid modifying the attachment query
-				if ( defined( 'DOING_AJAX' ) && DOING_AJAX && isset( $_POST['action'] ) && $_POST['action'] === 'woocommerce_do_ajax_product_import' ) {
-					return $query;
-				}
-
-				// Ensure we're only targeting 'attachment' post type
-				if ( ! isset( $query->query_vars['post_type'] ) || $query->query_vars['post_type'] !== 'attachment' ) {
-					return $query;
-				}
-
-				// Meta query to include media without '_igd_media_folder_id' or with '_igd_media_replace_id'
-				$meta_query[] = [
-					'relation' => 'OR',
-					[
-						'key'     => '_igd_media_folder_id',
-						'compare' => 'NOT EXISTS',
-					],
-					[
-						'key'     => '_igd_media_replace_id',
-						'compare' => 'EXISTS',
-					],
-				];
-
-				$query->set( 'meta_query', $meta_query );
-
-				return $query;
-
-			} );
 		}
 
-		// Load EDD integration
+		// Load EDD integration (only with Easy Digital Downloads installed)
 		if ( $this->is_active( 'edd' ) ) {
-			EDD::instance();
+			add_action( 'plugins_loaded', function () {
+				if ( function_exists( 'EDD' ) || class_exists( 'Easy_Digital_Downloads' ) ) {
+					EDD::instance();
+				}
+			} );
 		}
 
 		// Load WooCommerce integration
@@ -113,7 +88,9 @@ class Integrations {
 			add_action( 'dokan_loaded', function () {
 				Dokan::instance();
 			} );
+
 		}
+
 
 		// Tutor LMS
 		if ( $this->is_active( 'tutor' ) ) {
@@ -129,14 +106,27 @@ class Integrations {
 				CF7::instance();
 			}
 
-			// Elementor
-			if ( $this->is_active( 'elementor' ) || $this->is_active( 'elementor-form' ) || $this->is_active( 'metform' ) ) {
+			// Elementor (only with Elementor installed)
+			if ( ( $this->is_active( 'elementor' ) || $this->is_active( 'elementor-form' ) || $this->is_active( 'metform' ) )
+			     && ( defined( 'ELEMENTOR_VERSION' ) || did_action( 'elementor/loaded' ) ) ) {
 				Elementor::instance();
 			}
 
 			// Load WPForms integration
 			if ( $this->is_active( 'wpforms' ) && defined( 'WPFORMS_VERSION' ) ) {
-				new WPForms();
+				// The field extends WPForms_Field, which WPForms may not have loaded yet (it isn't on
+				// some admin-ajax requests, which then ended in a fatal error). Wait for it if needed.
+				$load_wpforms = function () {
+					if ( class_exists( '\WPForms_Field' ) && class_exists( WPForms::class ) ) {
+						new WPForms();
+					}
+				};
+
+				if ( class_exists( '\WPForms_Field', false ) ) {
+					$load_wpforms();
+				} else {
+					add_action( 'wpforms_loaded', $load_wpforms );
+				}
 			}
 
 			// Load Gravity Forms integration
@@ -156,7 +146,9 @@ class Integrations {
 
 			// Load Ninja Forms integration
 			if ( $this->is_active( 'ninjaforms' ) && function_exists( 'ninja_forms_three_table_exists' ) ) {
-				new NinjaForms();
+				// Loading the file registers the field; Ninja Forms creates the field object itself.
+				// (Creating one here ran its translated settings before init, which WordPress warns about.)
+				class_exists( NinjaForms::class );
 			}
 
 			// Load ACF integration
@@ -191,7 +183,10 @@ class Integrations {
 		}
 
 		if ( $this->is_active( 'cf7' ) ) {
-			if ( in_array( $hook, [ 'toplevel_page_wpcf7', 'contact_page_wpcf7-new' ] ) ) {
+			// The hook of "Add new" holds the translated menu name (contact_page_… in English only), so match the page too
+			$page = isset( $_GET['page'] ) ? sanitize_key( wp_unslash( $_GET['page'] ) ) : '';
+
+			if ( in_array( $hook, [ 'toplevel_page_wpcf7', 'contact_page_wpcf7-new' ], true ) || in_array( $page, [ 'wpcf7', 'wpcf7-new' ], true ) ) {
 				return true;
 			}
 		}
@@ -227,6 +222,43 @@ class Integrations {
 
 	}
 
+	public function localize_availability( $data, $hook = '' ) {
+		if ( is_admin() && current_user_can( 'manage_options' ) ) {
+			$data['integrationsAvailable'] = self::availability();
+		}
+
+		return $data;
+	}
+
+	/**
+	 * Which integrations have their plugin or theme installed and active here.
+	 */
+	public static function availability() {
+		$theme  = function_exists( 'wp_get_theme' ) ? wp_get_theme() : null;
+		$parent = $theme ? strtolower( (string) ( $theme->get_template() ?: '' ) ) : '';
+
+		return [
+			'media-library'    => true,
+			'classic-editor'   => true,
+			'gutenberg-editor' => true,
+			'elementor'        => defined( 'ELEMENTOR_VERSION' ),
+			'elementor-form'   => defined( 'ELEMENTOR_PRO_VERSION' ),
+			'metform'          => defined( 'METFORM_VERSION' ) || class_exists( '\\MetForm\\Plugin' ),
+			'divi'             => defined( 'ET_BUILDER_VERSION' ) || defined( 'ET_BUILDER_PLUGIN_VERSION' ) || in_array( $parent, [ 'divi', 'extra' ], true ),
+			'woocommerce'      => class_exists( 'WooCommerce' ),
+			'dokan'            => function_exists( 'dokan' ) || class_exists( 'WeDevs_Dokan' ),
+			'edd'              => function_exists( 'EDD' ) || class_exists( 'Easy_Digital_Downloads' ),
+			'tutor'            => function_exists( 'tutor' ) || defined( 'TUTOR_VERSION' ),
+			'acf'              => class_exists( 'ACF' ),
+			'cf7'              => defined( 'WPCF7_VERSION' ),
+			'wpforms'          => defined( 'WPFORMS_VERSION' ),
+			'gravityforms'     => class_exists( 'GFForms' ),
+			'fluentforms'      => defined( 'FLUENTFORM' ),
+			'formidableforms'  => function_exists( 'load_formidable_forms' ),
+			'ninjaforms'       => class_exists( 'Ninja_Forms' ),
+		];
+	}
+
 	/**
 	 * Check if integration is active
 	 *
@@ -234,7 +266,10 @@ class Integrations {
 	 *
 	 * @return bool
 	 */
-	public function is_active( $key ) {
+	public
+	function is_active(
+		$key
+	) {
 
 		$integrations = Helpers::get_settings( 'integrations', [
 			'classic-editor',
@@ -246,7 +281,8 @@ class Integrations {
 		return in_array( $key, $integrations );
 	}
 
-	public static function instance() {
+	public
+	static function instance() {
 		if ( null === self::$instance ) {
 			self::$instance = new self;
 		}

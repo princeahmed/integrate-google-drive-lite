@@ -43,14 +43,91 @@ class Proofing {
 		add_action( 'wp_ajax_nopriv_igd_proof_download', [ $this, 'proof_download' ] );
 
 		// Add selections to localize data
-		add_filter( 'igd_localize_data', [ $this, 'localize_data' ], 10, 2 );
+		// The Client Reviews inbox loads its own list (ClientReviews::ajax_list); nothing is put in the page data here
 	}
+
+    public static function can_manage() {
+        return current_user_can( 'manage_options' ) || Helpers::user_can_access( 'proofing_submissions' );
+    }
+
+    private static function require_management() {
+        Ajax::instance()->check_nonce();
+        if ( ! self::can_manage() ) { Access::deny(); }
+    }
+
+    private static function selection_id( $id ) {
+        if ( ! ( is_int( $id ) || is_string( $id ) ) || ! ctype_digit( (string) $id ) || (int) $id < 1 ) { Access::deny(); }
+        return (int) $id;
+    }
+
+    /** A typed email is a contact address, not authentication to existing selections. */
+    private static function guest_key( $module_id, $create = false ) {
+        $token = $_COOKIE['igd_proof_session'] ?? '';
+        if ( ! is_string( $token ) || ! preg_match( '/^[a-f0-9]{64}$/D', $token ) ) {
+            if ( ! $create ) { return ''; }
+            $token = bin2hex( random_bytes( 32 ) );
+            setcookie( 'igd_proof_session', $token, [ 'expires' => time() + 30 * DAY_IN_SECONDS,
+                'path' => COOKIEPATH ?: '/', 'domain' => COOKIE_DOMAIN,
+                'secure' => is_ssl(), 'httponly' => true, 'samesite' => 'Lax' ] );
+            $_COOKIE['igd_proof_session'] = $token;
+        }
+        return 'igd_proof_owner_' . hash( 'sha256', $module_id . ':' . $token );
+    }
+
+    /** Return only a selection owned by this user/browser, or explicitly requested by a manager. */
+    public function get_user_selection( $module_id, $requested_id = null ) {
+        $module_id = self::selection_id( $module_id );
+        $args = [ 'shortcode_id' => $module_id ];
+        if ( null !== $requested_id && '' !== $requested_id ) { $args['id'] = self::selection_id( $requested_id ); }
+        if ( ! empty( $args['id'] ) && self::can_manage() ) {
+            // Explicit manager access; do not expose all submissions in an ordinary public render.
+        } elseif ( is_user_logged_in() ) {
+            $args['user_id'] = get_current_user_id();
+        } else {
+            $key = self::guest_key( $module_id );
+            $owner = $key ? get_transient( $key ) : false;
+            if ( ! $owner || $owner['expires'] <= time() || ( isset( $args['id'] ) && $args['id'] !== $owner['id'] ) ) { return null; }
+            $args['id'] = $owner['id'];
+            $args['user_id'] = 0;
+        }
+        $rows = $this->get_selections( $args );
+        return $rows ? reset( $rows ) : null;
+    }
+
+    /** Opaque email credential, limited to one selection and 30 days. */
+    public static function csv_link( $selection_id ) {
+        $selection_id = self::selection_id( $selection_id );
+        $token = bin2hex( random_bytes( 32 ) );
+        set_transient( 'igd_proof_csv_' . hash( 'sha256', $token ), [
+            'id' => $selection_id, 'expires' => time() + 30 * DAY_IN_SECONDS,
+        ], 30 * DAY_IN_SECONDS );
+        return add_query_arg( [ 'action' => 'igd_proof_download', 'selection_id' => $selection_id,
+            'proof_grant' => $token ], admin_url( 'admin-ajax.php' ) );
+    }
+
+    public function download_selection() {
+        $id = self::selection_id( $_REQUEST['selection_id'] ?? null );
+        if ( isset( $_REQUEST['proof_grant'] ) ) {
+            $token = $_REQUEST['proof_grant'];
+            if ( ! is_string( $token ) || ! preg_match( '/^[a-f0-9]{64}$/D', $token ) ) { Access::deny(); }
+            $grant = get_transient( 'igd_proof_csv_' . hash( 'sha256', $token ) );
+            if ( ! $grant || $grant['expires'] <= time() || $grant['id'] !== $id ) { Access::deny(); }
+        } else {
+            // Preserve old manager links, but a generic nonce never grants public selection access.
+            $nonce = $_REQUEST['nonce'] ?? '';
+            if ( ! self::can_manage() || ! is_string( $nonce ) ||
+                ( ! wp_verify_nonce( $nonce, 'igd_proof_download' ) && ! wp_verify_nonce( $nonce, 'igd_photo_proof_download' ) ) ) { Access::deny(); }
+        }
+        $rows = $this->get_selections( [ 'id' => $id ] );
+        if ( ! $rows ) { wp_send_json_error( __( 'Selection not found', 'integrate-google-drive' ), 404 ); }
+        return $rows[0];
+    }
 
 	public function localize_data( $data, $hook ) {
 
 		global $current_screen;
 
-		if ( is_object( $current_screen ) && 'google-drive_page_integrate-google-drive-proofing-submissions' === $current_screen->id ) {
+		if ( self::can_manage() && is_object( $current_screen ) && in_array( $current_screen->id, [ 'google-drive_page_integrate-google-drive-client-reviews', 'google-drive_page_integrate-google-drive-proofing-submissions' ], true ) ) {
 			$data['selections'] = $this->get_selections();
 		}
 
@@ -78,6 +155,13 @@ class Proofing {
 			}
 		}
 
+		// Changed since (created or updated)
+		if ( ! empty( $args['since'] ) ) {
+			$where[]  = '( created_at >= %s OR updated_at >= %s )';
+			$values[] = $args['since'];
+			$values[] = $args['since'];
+		}
+
 		$sql = "SELECT * FROM {$this->table}";
 		if ( $where ) {
 			$sql .= ' WHERE ' . implode( ' AND ', $where );
@@ -85,6 +169,10 @@ class Proofing {
 
 		// Order by newest first
 		$sql .= ' ORDER BY id DESC';
+
+		if ( ! empty( $args['limit'] ) ) {
+			$sql .= ' LIMIT ' . max( 1, (int) $args['limit'] );
+		}
 
 		$rows = $values
 			? $wpdb->get_results( $wpdb->prepare( $sql, ...$values ), ARRAY_A )
@@ -94,7 +182,7 @@ class Proofing {
 	}
 
 	public function get_selections_callback() {
-		Ajax::instance()->check_nonce();
+		self::require_management();
 
 		wp_send_json_success( $this->get_selections() );
 	}
@@ -107,15 +195,15 @@ class Proofing {
 				'id'            => $file['id'],
 				'accountId'     => $file['accountId'],
 				'name'          => $file['name'],
-				'description'   => $file['description'],
-				'size'          => $file['size'],
+				'description'   => $file['description'] ?? '',
+				'size'          => $file['size'] ?? '',
 				'type'          => $file['type'],
-				'extension'     => $file['extension'],
-				'thumbnailLink' => $file['thumbnailLink'],
-				'iconLink'      => $file['iconLink'],
-				'webViewLink'   => $file['webViewLink'],
+				'extension'     => $file['extension'] ?? '',
+				'thumbnailLink' => $file['thumbnailLink'] ?? '',
+				'iconLink'      => $file['iconLink'] ?? '',
+				'webViewLink'   => $file['webViewLink'] ?? '',
 				'reviewTag'     => $file['reviewTag'] ?? '',
-				'permissions'   => $file['permissions'],
+				'permissions'   => $file['permissions'] ?? '',
 			];
 		}
 
@@ -161,9 +249,9 @@ class Proofing {
 	 * ---------------------------------------------------------------------- */
 
 	public function change_submission_status() {
-		Ajax::instance()->check_nonce();
+		self::require_management();
 
-		$id = ! empty( $_REQUEST['id'] ) ? (int) $_REQUEST['id'] : 0;
+		$id = self::selection_id( $_REQUEST['id'] ?? null );
 
 		global $wpdb;
 
@@ -182,9 +270,9 @@ class Proofing {
 
 	public function delete_selection() {
 
-		Ajax::instance()->check_nonce();
+		self::require_management();
 
-		$id = ! empty( $_REQUEST['id'] ) ? (int) $_REQUEST['id'] : 0;
+		$id = self::selection_id( $_REQUEST['id'] ?? null );
 
 		global $wpdb;
 
@@ -201,9 +289,11 @@ class Proofing {
 
 	public function delete_submissions() {
 
-		Ajax::instance()->check_nonce();
+		self::require_management();
 
-		$ids = ! empty( $_REQUEST['ids'] ) ? Helpers::sanitize_array( $_REQUEST['ids'] ) : [];
+		$ids = $_REQUEST['ids'] ?? [];
+        if ( ! is_array( $ids ) || ! $ids ) { Access::deny(); }
+        $ids = array_values( array_unique( array_map( [ self::class, 'selection_id' ], $ids ) ) );
 
 		global $wpdb;
 
@@ -228,36 +318,19 @@ class Proofing {
 	public function handle_email_required() {
 		Ajax::instance()->check_nonce();
 
-		Ajax::instance()->set_current_shortcode_data();
-
-		$shortcode_id = sanitize_text_field( $_POST['shortcodeId'] ?? '' );
-		$email        = sanitize_email( $_POST['email'] ?? '' );
-
-		if ( ! is_email( $email ) ) {
-			wp_send_json_error( __( 'Invalid email address.', 'integrate-google-drive' ) );
-		}
-
-		setcookie( 'igd_user_email', $email, [
-			'expires'  => 0,
-			'path'     => COOKIEPATH,
-			'domain'   => COOKIE_DOMAIN,
-			'secure'   => is_ssl(),
-			'httponly' => true,
-			'samesite' => 'Strict',
-		] );
-
-		$_COOKIE['igd_user_email'] = $email;
-
-		$shortcode_data = Shortcode::get_shortcode_data( $shortcode_id, true );
-
-		$selection = $this->get_selections( [
-			'email'        => $email,
-			'shortcode_id' => $shortcode_id,
-		] );
-
-		if ( $selection ) {
-			$shortcode_data['selection'] = reset( $selection );
-		}
+        $access = Access::authorize( 'photo_proof' );
+        $shortcode_data = $access->config();
+        $shortcode_id = self::selection_id( $shortcode_data['id'] ?? null );
+        $posted_email = $_POST['email'] ?? '';
+        if ( ! is_string( $posted_email ) || ! is_email( $email = sanitize_email( $posted_email ) ) ) {
+            wp_send_json_error( __( 'Invalid email address.', 'integrate-google-drive' ) );
+        }
+        self::guest_key( $shortcode_id, true );
+        setcookie( 'igd_user_email', $email, [ 'expires' => 0, 'path' => COOKIEPATH ?: '/',
+            'domain' => COOKIE_DOMAIN, 'secure' => is_ssl(), 'httponly' => true, 'samesite' => 'Lax' ] );
+        $_COOKIE['igd_user_email'] = $email;
+        $selection = $this->get_user_selection( $shortcode_id );
+        if ( $selection ) { $shortcode_data['selection'] = $selection; }
 
 		$content = Shortcode::instance()->render_shortcode( [], $shortcode_data );
 		wp_send_json_success( $content );
@@ -271,32 +344,66 @@ class Proofing {
 
 		Ajax::instance()->check_nonce();
 
-		$shortcode_id = sanitize_text_field( $_REQUEST['shortcodeId'] ?? '' );
-		if ( empty( $shortcode_id ) ) {
-			wp_send_json_error( __( 'Invalid shortcode ID', 'integrate-google-drive' ) );
-		}
-
-		Ajax::instance()->set_current_shortcode_data();
-
-		$selection = ! empty( $_POST['selection'] ) ? Helpers::sanitize_array( $_POST['selection'] ) : false;
-		$selected  = ! empty( $_POST['selected'] ) ? Helpers::sanitize_array( $_POST['selected'] ) : [];
-		$message   = sanitize_textarea_field( $_POST['message'] ?? '' );
-
-		// User
-		$user = [ 'id' => '', 'name' => '', 'email' => '' ];
-
-		if ( ! empty( $selection['user'] ) ) {
-			$user = $selection['user'];
-		} elseif ( is_user_logged_in() ) {
-			$u    = wp_get_current_user();
-			$user = [
-				'id'    => $u->ID,
-				'name'  => $u->display_name,
-				'email' => $u->user_email,
-			];
-		} elseif ( isset( $_COOKIE['igd_user_email'] ) ) {
-			$user['email'] = sanitize_email( $_COOKIE['igd_user_email'] );
-		}
+        $access = Access::authorize( 'photo_proof' );
+        $shortcode_data = $access->config();
+        $shortcode_id = self::selection_id( $shortcode_data['id'] ?? null );
+        $posted_selection = $_POST['selection'] ?? [];
+        if ( ! is_array( $posted_selection ) && ! in_array( $posted_selection, [ '', 'false', false, null ], true ) ) { Access::deny(); }
+        $requested_id = is_array( $posted_selection ) ? ( $posted_selection['id'] ?? null ) : null;
+        $selection = $this->get_user_selection( $shortcode_id, $requested_id );
+        if ( null !== $requested_id && ! $selection ) { Access::deny(); }
+        // Picks can be locked once they are sent
+        if ( $selection && class_exists( '\\IGD\\ClientReviews' ) && ! ClientReviews::setting( 'proofAllowChanges' ) ) {
+            wp_send_json_error( [ 'message' => __( 'Your picks were already sent and can no longer be changed.', 'integrate-google-drive' ) ] );
+        }
+        $posted = $_POST['selected'] ?? [];
+        if ( ! is_array( $posted ) || ! $posted ) { Access::deny(); }
+        $selected = [];
+        foreach ( $posted as $file ) {
+            if ( ! is_array( $file ) ) { Access::deny(); }
+            $account = $access->account( $file['accountId'] ?? '' );
+            $trusted = $access->file( $file['id'] ?? '', $account );
+            $tag = $file['reviewTag'] ?? [];
+            if ( ! is_array( $tag ) ) { Access::deny(); }
+            $trusted['reviewTag'] = [];
+            foreach ( [ 'label', 'color', 'value' ] as $key ) {
+                if ( isset( $tag[$key] ) ) {
+                    if ( ! is_scalar( $tag[$key] ) ) { Access::deny(); }
+                    $trusted['reviewTag'][$key] = sanitize_text_field( $tag[$key] );
+                }
+            }
+            $selected[] = $trusted;
+        }
+        if ( class_exists( '\\IGD\\ClientReviews' ) && ClientReviews::setting( 'proofRequireLabel' ) ) {
+            foreach ( $selected as $file ) {
+                if ( empty( $file['reviewTag']['value'] ) ) {
+                    wp_send_json_error( [ 'message' => __( 'Please give every picked file a label before sending.', 'integrate-google-drive' ) ] );
+                }
+            }
+        }
+        if ( isset( $_POST['message'] ) && ! is_string( $_POST['message'] ) ) { Access::deny(); }
+        if ( isset( $_REQUEST['page'] ) && ! is_string( $_REQUEST['page'] ) ) { Access::deny(); }
+        $message = sanitize_textarea_field( $_POST['message'] ?? '' );
+        if ( $selection ) {
+            $user = $selection['user'];
+        } elseif ( is_user_logged_in() ) {
+            $u = wp_get_current_user();
+            $user = [ 'id' => $u->ID, 'name' => $u->display_name, 'email' => $u->user_email ];
+        } else {
+            $email = $_COOKIE['igd_user_email'] ?? '';
+            // Without the email screen, guests give their email when they send
+            if ( ( ! is_string( $email ) || ! is_email( sanitize_email( $email ) ) ) && class_exists( '\\IGD\\ClientReviews' ) && ! ClientReviews::setting( 'proofRequireEmail' ) ) {
+                $email = is_string( $_POST['email'] ?? null ) ? sanitize_email( wp_unslash( $_POST['email'] ) ) : '';
+                if ( ! is_email( $email ) ) {
+                    wp_send_json_error( [ 'message' => __( 'Please enter a valid email address so we know who sent these picks.', 'integrate-google-drive' ) ] );
+                }
+                setcookie( 'igd_user_email', $email, [ 'expires' => 0, 'path' => COOKIEPATH ?: '/', 'domain' => COOKIE_DOMAIN, 'secure' => is_ssl(), 'httponly' => true, 'samesite' => 'Lax' ] );
+                $_COOKIE['igd_user_email'] = $email;
+            }
+            if ( ! is_string( $email ) || ! is_email( sanitize_email( $email ) ) ) { Access::deny(); }
+            $user = [ 'id' => 0, 'name' => '', 'email' => sanitize_email( $email ) ];
+            self::guest_key( $shortcode_id, true );
+        }
 
 		$selection_id = $this->insert_selection(
 			$shortcode_id,
@@ -306,20 +413,35 @@ class Proofing {
 			$selection
 		);
 
-		$shortcode_data = Shortcode::get_shortcode_data( $shortcode_id, true );
+        if ( ! $selection_id ) { wp_send_json_error( __( 'Unable to save selection.', 'integrate-google-drive' ), 500 ); }
+        if ( ! is_user_logged_in() ) {
+            set_transient( self::guest_key( $shortcode_id, true ), [ 'id' => $selection_id, 'expires' => time() + 30 * DAY_IN_SECONDS ], 30 * DAY_IN_SECONDS );
+        }
 
-		// Send notification email if enabled
-		if ( ! empty( $shortcode_data['notifications'] ) && ! empty( $shortcode_data['notifications']['proofNotification'] ) ) {
+		// History, change tracking and the client's receipt
+		if ( class_exists( '\\IGD\\ClientReviews' ) ) {
+			ClientReviews::after_save( $selection_id, $selection ?: null );
+
+			if ( empty( $_POST['noCopy'] ) ) {
+				ClientReviews::send_client_copy( $user, $shortcode_data['title'] ?? '', $this->normalize_files( $selected ), $message, esc_url_raw( $_REQUEST['page'] ?? '' ), (bool) $selection );
+			}
+		}
+
+		// Send notification email: the module's own recipients, or the Client Reviews default
+		$module_notify = ! empty( $shortcode_data['notifications'] ) && ! empty( $shortcode_data['notifications']['proofNotification'] );
+		$fallback      = ! $module_notify && class_exists( '\\IGD\\ClientReviews' ) ? ClientReviews::admin_recipients() : [];
+
+		if ( $module_notify || $fallback ) {
 
 			$shortcode_title = $shortcode_data['title'];
 			$shortcode_type  = $shortcode_data['type'];
 
-			$recipients        = Notifications::get_recipients( $shortcode_data['notifications'], $shortcode_data['folders'] );
+			$recipients        = $module_notify ? Notifications::get_recipients( $shortcode_data['notifications'], $shortcode_data['folders'] ) : $fallback;
 			$primary_recipient = $recipients[0] ?? get_bloginfo( 'admin_email' );
 			$bcc               = implode( ',', array_slice( $recipients, 1 ) );
 
 			$subject = $selection
-				? sprintf( __( 'Proof selection has been updated for the "%s" module', 'integrate-google-drive' ), $shortcode_title )
+				? sprintf( __( 'Client review updated for the "%s" module', 'integrate-google-drive' ), $shortcode_title )
 				: sprintf( __( 'New proof selection submitted for the "%s" module', 'integrate-google-drive' ), $shortcode_title );
 
 			ob_start();
@@ -350,32 +472,18 @@ class Proofing {
 
 	public function proof_download() {
 
-		if (
-			empty( $_REQUEST['nonce'] ) ||
-			! wp_verify_nonce( $_REQUEST['nonce'], 'igd_photo_proof_download' )
-		) {
-			wp_send_json_error( __( 'Invalid nonce', 'integrate-google-drive' ) );
-		}
-
-		$selection_id = (int) ( $_REQUEST['selection_id'] ?? 0 );
-		if ( ! $selection_id ) {
-			wp_send_json_error( __( 'Invalid selection ID', 'integrate-google-drive' ) );
-		}
-
-		$selection = $this->get_selections( [ 'id' => $selection_id ] );
-		if ( empty( $selection ) ) {
-			wp_send_json_error( __( 'Selection not found', 'integrate-google-drive' ) );
-		}
-
-		$selection = $selection[0];
+        $selection = $this->download_selection();
+        $selection_id = (int) $selection['id'];
 		$files     = $selection['files'] ?? [];
 
+        nocache_headers();
+        header( 'Referrer-Policy: no-referrer' );
 		header( 'Content-Type: text/csv; charset=utf-8' );
 		header( "Content-Disposition: attachment; filename=selection-{$selection_id}.csv" );
 
 		$out = fopen( 'php://output', 'w' );
 
-		fputcsv( $out, [
+		self::write_csv_row( $out, [
 			'Selection ID',
 			'Shortcode ID',
 			'User ID',
@@ -391,7 +499,7 @@ class Proofing {
 		] );
 
 		foreach ( $files as $i => $file ) {
-			fputcsv( $out, [
+			self::write_csv_row( $out, [
 				$i === 0 ? $selection['id'] : '',
 				$i === 0 ? $selection['shortcode_id'] : '',
 				$i === 0 ? ( $selection['user']['id'] ?? '' ) : '',
@@ -414,6 +522,14 @@ class Proofing {
 	 * DB
 	 * ---------------------------------------------------------------------- */
 
+    public static function write_csv_row( $stream, array $row ) {
+        $row = array_map( function ( $value ) {
+            $value = (string) $value;
+            return preg_match( '/^[\s]*[=+@-]|^[\t\r\n]/', $value ) ? "'" . $value : $value;
+        }, $row );
+        fputcsv( $stream, $row, ',', '"', '' );
+    }
+
 	public function insert_selection( $shortcode_id, $selected, $user, $message, $selection = false ) {
 		global $wpdb;
 
@@ -421,7 +537,7 @@ class Proofing {
 		$page  = esc_url_raw( $_REQUEST['page'] ?? '' );
 
 		if ( ! empty( $selection['id'] ) ) {
-			$wpdb->update(
+			$result = $wpdb->update(
 				$this->table,
 				[
 					'files'      => maybe_serialize( $files ),
@@ -434,10 +550,10 @@ class Proofing {
 				[ '%d' ]
 			);
 
-			return (int) $selection['id'];
+			return false === $result ? 0 : (int) $selection['id'];
 		}
 
-		$wpdb->insert(
+		$result = $wpdb->insert(
 			$this->table,
 			[
 				'shortcode_id' => (int) $shortcode_id,
@@ -450,7 +566,7 @@ class Proofing {
 			[ '%d', '%d', '%s', '%s', '%s', '%s' ]
 		);
 
-		return (int) $wpdb->insert_id;
+		return false === $result ? 0 : (int) $wpdb->insert_id;
 	}
 
 	public static function view() {

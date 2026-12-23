@@ -16,7 +16,7 @@ class Stream {
 		$app  = App::instance( $account_id );
 		$file = $app->get_file_by_id( $file_id );
 
-		if ( Helpers::is_shortcut( $file['type'] ) ) {
+		if ( ! empty( $file['type'] ) && Helpers::is_shortcut( $file['type'] ) ) {
 			$file = $app->get_file_by_id( $file['shortcutDetails']['targetId'] );
 		}
 
@@ -32,7 +32,13 @@ class Stream {
 			wp_die( 'Unauthorized access' );
 		}
 
-		do_action( 'igd_insert_log', [
+		if ( empty( $this->file['id'] ) || empty( $this->file['size'] ) ) {
+			status_header( 404 );
+			wp_die( 'File not found' );
+		}
+
+		// A player fetches one file in many range requests: count a play once, on its first request
+		if ( self::is_first_request() ) do_action( 'igd_insert_log', [
 			'type'       => 'stream',
 			'file_id'    => $this->file['id'],
 			'file_name'  => $this->file['name'],
@@ -47,7 +53,9 @@ class Stream {
 		@ini_set( 'zlib.output_compression', 'Off' );
 		@session_write_close();
 
-		wp_ob_end_flush_all();
+		while ( ob_get_level() > 0 ) {
+			ob_end_clean();
+		}
 
 		$chunk_size = $this->get_chunk_size( $is_tutor_lms ? 'high' : '' );
 		$size       = $this->file['size'] ?? 0;
@@ -58,12 +66,12 @@ class Stream {
 		header( 'Accept-Ranges: bytes' );
 		header( 'Content-Type: ' . $this->file['type'] );
 		header( 'X-Accel-Buffering: no' );
-		header( 'Content-Disposition: inline; filename="' . basename( $this->file['name'] ) . '"' );
+		header( 'Content-Disposition: inline; filename="' . sanitize_file_name( basename( $this->file['name'] ) ) . '"' );
 
+		// Only the visitor's own browser may keep this: it passed a permission check, a shared cache or CDN must not reuse it
 		$seconds_to_cache = 60 * 60 * 24;
 		header( 'Expires: ' . gmdate( 'D, d M Y H:i:s', time() + $seconds_to_cache ) . ' GMT' );
-		header( 'Pragma: cache' );
-		header( "Cache-Control: max-age={$seconds_to_cache}" );
+		header( "Cache-Control: private, max-age={$seconds_to_cache}" );
 
 		if ( isset( $_SERVER['HTTP_RANGE'] ) ) {
 			$c_end = $end;
@@ -110,12 +118,14 @@ class Stream {
 				break;
 			}
 
-			$chunk_end = min( $chunk_start + $chunk_size, $end );
+			$chunk_end = min( $chunk_start + $chunk_size - 1, $end );
 			$this->stream_get_chunk( $chunk_start, $chunk_end );
 			$chunk_start = $chunk_end + 1;
 
 			Helpers::server_throttle( $is_tutor_lms ? 'high' : '' );
 		}
+
+		exit;
 
 	}
 
@@ -129,7 +139,8 @@ class Stream {
 		$request = new \IGDGoogle_Http_Request( $this->get_api_url(), 'GET', $headers );
 		$request->disableGzip();
 
-		$client = App::instance()->client;
+		$account_id = $this->file['accountId'] ?? '';
+		$client     = App::instance( $account_id )->client;
 		$client->getIo()->setOptions( [
 			CURLOPT_RETURNTRANSFER => false,
 			CURLOPT_FOLLOWLOCATION => true,
@@ -145,6 +156,20 @@ class Stream {
 			sleep( 1 );
 			$client->getAuth()->authenticatedRequest( $request );
 		}
+	}
+
+	/**
+	 * True for the request that starts playback (no Range, or a range from byte 0), false for seeks and later chunks.
+	 */
+	public static function is_first_request() {
+		if ( empty( $_SERVER['HTTP_RANGE'] ) ) {
+			return true;
+		}
+
+		$range = trim( (string) $_SERVER['HTTP_RANGE'] );
+
+		// Safari first probes with bytes=0-1, then asks for the file: count the real request only
+		return 0 === strpos( $range, 'bytes=0-' ) && 'bytes=0-1' !== $range;
 	}
 
 	public function stream_chunk_to_output( $ch, $str ) {

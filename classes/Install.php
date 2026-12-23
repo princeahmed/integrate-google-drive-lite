@@ -33,6 +33,7 @@ class Install {
 			self::create_default_data();
 			self::add_default_settings();
 			self::create_tables();
+			update_option( 'igd_db_version', self::DB_VERSION, true );
 			self::create_thumbnails_folder();
 			self::flush_rewrite_rules();
 		}
@@ -98,9 +99,8 @@ class Install {
 	 * Load required dependencies for the plugin activation and update process.
 	 */
 	private static function load_dependencies() {
-		if ( ! class_exists( 'IGD\Update' ) ) {
-			require_once IGD_INCLUDES . '/class-update.php';
-		}
+		// IGD\Update is autoloaded from classes/Update.php
+		class_exists( 'IGD\Update' );
 	}
 
 	/**
@@ -127,13 +127,12 @@ class Install {
 			return;
 		}
 
-		$settings = Helpers::get_settings();
+		Settings::update( [
+			'integrations'   => self::get_default_integrations(),
 
-		// Get default integrations list
-		$integrations = self::get_default_integrations();
-
-		$settings['integrations'] = $integrations;
-		update_option( 'igd_settings', $settings );
+			// New sites keep a year of activity; existing sites keep whatever they chose
+			'statsRetention' => 365,
+		] );
 	}
 
 	/**
@@ -169,13 +168,28 @@ class Install {
 		$hooks = [
 			'igd_sync_interval',
 			'igd_restore_sharing_interval',
+			'igd_daily_report',
+			'igd_weekly_report',
+			'igd_monthly_report',
 			'igd_statistics_daily_report',
 			'igd_statistics_weekly_report',
 			'igd_statistics_monthly_report',
+			'igd_insights_cleanup',
+			'igd_uf_daily_check',
+			'igd_uf_notify',
+			'igd_lost_authorization_notice',
+			'igd_backup_cron',
+			'igd_backup_run',
+			'igd_backup_scheduled',
 		];
 
 		foreach ( $hooks as $hook ) {
-			self::unschedule_event( $hook );
+			// Every occurrence, whatever its arguments
+			if ( function_exists( 'wp_unschedule_hook' ) ) {
+				wp_unschedule_hook( $hook );
+			} else {
+				self::unschedule_event( $hook );
+			}
 		}
 	}
 
@@ -192,8 +206,34 @@ class Install {
 		}
 	}
 
+	/** Bump when a table definition below changes; maybe_upgrade_db() then applies it once. */
+	const DB_VERSION = 3;
+
 	/**
-	 * Create required database tables during plugin activation.
+	 * Bring the tables up to the current definition after an update (once per DB_VERSION).
+	 */
+	public static function maybe_upgrade_db() {
+		if ( (int) get_option( 'igd_db_version', 0 ) >= self::DB_VERSION ) {
+			return;
+		}
+
+		// One request at a time
+		if ( get_transient( 'igd_db_upgrading' ) ) {
+			return;
+		}
+		set_transient( 'igd_db_upgrading', 1, 5 * MINUTE_IN_SECONDS );
+
+		self::create_tables();
+
+		update_option( 'igd_db_version', self::DB_VERSION, true );
+		delete_transient( 'igd_db_upgrading' );
+	}
+
+	/**
+	 * Create the tables, or bring existing ones up to these definitions.
+	 *
+	 * dbDelta() compares each definition with the live table and adds missing columns and indexes
+	 * (it needs plain CREATE TABLE, one column per line, and two spaces after PRIMARY KEY).
 	 */
 	public static function create_tables() {
 		global $wpdb;
@@ -201,75 +241,84 @@ class Install {
 		$wpdb->hide_errors();
 		require_once ABSPATH . 'wp-admin/includes/upgrade.php';
 
-		global $wpdb;
-
 		$charset_collate = $wpdb->get_charset_collate();
 
 		$tables = [
 
-			// Files table
-			"CREATE TABLE IF NOT EXISTS {$wpdb->prefix}integrate_google_drive_files (
-			id VARCHAR(60) NOT NULL,
-			name TEXT NULL,
-			size BIGINT NULL,
-			parent_id TEXT,
-			account_id TEXT NOT NULL,
-			type VARCHAR(255) NOT NULL,
-			extension VARCHAR(10) NOT NULL,
-			data LONGTEXT,
-			is_computers TINYINT(1) DEFAULT 0,
-			is_shared_with_me TINYINT(1) DEFAULT 0,
-			is_starred TINYINT(1) DEFAULT 0,
-			is_shared_drive TINYINT(1) DEFAULT 0,
-			created TEXT NULL,
-			updated TEXT NULL,
-			PRIMARY KEY (id)
-		) $charset_collate;",
+			// Cached Drive files: listings filter on account + parent folder
+			"CREATE TABLE {$wpdb->prefix}integrate_google_drive_files (
+id varchar(60) NOT NULL,
+name text NULL,
+size bigint(20) NULL,
+parent_id varchar(191) NULL,
+account_id varchar(100) NOT NULL,
+type varchar(255) NOT NULL,
+extension varchar(10) NOT NULL,
+data longtext NULL,
+is_computers tinyint(1) DEFAULT 0,
+is_shared_with_me tinyint(1) DEFAULT 0,
+is_starred tinyint(1) DEFAULT 0,
+is_shared_drive tinyint(1) DEFAULT 0,
+created text NULL,
+updated text NULL,
+PRIMARY KEY  (id),
+KEY igd_account_parent (account_id,parent_id)
+) $charset_collate;",
 
-			// Shortcodes table
-			"CREATE TABLE IF NOT EXISTS {$wpdb->prefix}integrate_google_drive_shortcodes (
-			id BIGINT(20) NOT NULL AUTO_INCREMENT,
-			title VARCHAR(255) NULL,
-			status VARCHAR(6) NULL DEFAULT 'on',
-			type VARCHAR(255) NULL,
-			user_id BIGINT(20) NULL,
-			config LONGTEXT NULL,
-			locations LONGTEXT NULL,
-			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-			updated_at TIMESTAMP NULL,
-			PRIMARY KEY (id)
-		) $charset_collate;",
+			// Modules
+			"CREATE TABLE {$wpdb->prefix}integrate_google_drive_shortcodes (
+id bigint(20) NOT NULL AUTO_INCREMENT,
+title varchar(255) NULL,
+status varchar(6) NULL DEFAULT 'on',
+type varchar(255) NULL,
+user_id bigint(20) NULL,
+config longtext NULL,
+locations longtext NULL,
+created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+updated_at timestamp NULL,
+PRIMARY KEY  (id)
+) $charset_collate;",
 
-			// Logs table
-			"CREATE TABLE IF NOT EXISTS {$wpdb->prefix}integrate_google_drive_logs (
-			id INT NOT NULL AUTO_INCREMENT,
-			shortcode_id INT UNSIGNED DEFAULT NULL,
-			type VARCHAR(255) NULL,
-			user_id INT NULL,
-			file_id TEXT NOT NULL,
-			file_type TEXT NULL,
-			file_name TEXT NULL,
-			page TEXT NULL,
-			account_id TEXT NOT NULL,
-			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-			PRIMARY KEY (id)
-		) $charset_collate;",
+			// Activity (Insights)
+			"CREATE TABLE {$wpdb->prefix}integrate_google_drive_logs (
+id int(11) NOT NULL AUTO_INCREMENT,
+shortcode_id int(10) unsigned DEFAULT NULL,
+type varchar(255) NULL,
+user_id int(11) NULL,
+file_id text NOT NULL,
+file_type text NULL,
+file_name text NULL,
+page text NULL,
+account_id text NOT NULL,
+visitor varchar(40) NULL DEFAULT NULL,
+meta varchar(191) NULL DEFAULT NULL,
+created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+PRIMARY KEY  (id),
+KEY igd_created (created_at),
+KEY igd_type_created (type(32),created_at),
+KEY igd_file (file_id(64)),
+KEY igd_user (user_id)
+) $charset_collate;",
 
-			// Table for storing user selections
-			"CREATE TABLE IF NOT EXISTS {$wpdb->prefix}integrate_google_drive_selections (
-			id INT UNSIGNED NOT NULL AUTO_INCREMENT,
-			shortcode_id INT UNSIGNED DEFAULT NULL,
-			user_id INT UNSIGNED DEFAULT NULL,
-			email VARCHAR(255) NOT NULL,
-    		status TINYINT(1) NOT NULL DEFAULT 0,
-			files TEXT DEFAULT NULL,
-			message MEDIUMTEXT DEFAULT NULL,
-			page TEXT NULL,
-			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-			PRIMARY KEY (id)
-		) $charset_collate;"
-
+			// Client Reviews: picks sent by clients
+			"CREATE TABLE {$wpdb->prefix}integrate_google_drive_selections (
+id int(10) unsigned NOT NULL AUTO_INCREMENT,
+shortcode_id int(10) unsigned DEFAULT NULL,
+user_id int(10) unsigned DEFAULT NULL,
+email varchar(255) NOT NULL,
+status tinyint(1) NOT NULL DEFAULT 0,
+files text DEFAULT NULL,
+message mediumtext DEFAULT NULL,
+page text NULL,
+note text NULL,
+history mediumtext NULL,
+created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+updated_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+PRIMARY KEY  (id),
+KEY igd_shortcode (shortcode_id),
+KEY igd_user (user_id),
+KEY igd_email (email(64))
+) $charset_collate;",
 
 		];
 

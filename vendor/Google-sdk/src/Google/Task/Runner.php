@@ -228,7 +228,7 @@ class IGDGoogle_Task_Runner
         )
     );
 
-    usleep($delay * 1000000);
+    usleep((int) ($delay * 1000000));
   }
 
   /**

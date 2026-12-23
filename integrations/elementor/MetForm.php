@@ -10,6 +10,7 @@ use MetForm\Traits\Common_Controls;
 use MetForm\Traits\Conditional_Controls;
 use MetForm\Utils\Util;
 use MetForm\Widgets\Widget_Notice;
+use IGD\FormUploads;
 
 defined( 'ABSPATH' ) || exit();
 
@@ -63,21 +64,7 @@ class MetForm extends Widget_Base {
 
 	public function register_controls() {
 
-		$shortcodes = Shortcode::get_shortcodes();
-
-		$shortcodes = array_filter( $shortcodes, function ( $shortcode ) {
-			return 'browser' === $shortcode['type'] || 'uploader' === $shortcode['type'];
-		} );
-
-		$options = [
-			'' => __( 'Select Module', 'integrate-google-drive' ),
-		];
-
-		if ( ! empty( $shortcodes ) ) {
-			foreach ( $shortcodes as $shortcode ) {
-				$options[ $shortcode['id'] ] = $shortcode['title'];
-			}
-		}
+		$options = [ '' => __( 'Select Module', 'integrate-google-drive' ) ] + FormUploads::module_options();
 
 		$this->start_controls_section(
 			'content_section',
@@ -165,6 +152,22 @@ class MetForm extends Widget_Base {
 
 	}
 
+	/**
+	 * Label or help text, escaped the way MetForm's own fields do it. MetForm renamed this helper
+	 * (react_entity_support() in older versions, esc_mflt_react_entity() now), so use whichever it has.
+	 */
+	private static function label_text( $text, $render_on_editor ) {
+		if ( method_exists( Util::class, 'esc_mflt_react_entity' ) ) {
+			return Util::esc_mflt_react_entity( $text, $render_on_editor );
+		}
+
+		if ( method_exists( Util::class, 'react_entity_support' ) ) {
+			return esc_html( Util::react_entity_support( $text, $render_on_editor ) );
+		}
+
+		return esc_html( $text );
+	}
+
 	public function render() {
 		$settings = $this->get_settings_for_display();
 		extract( $settings );
@@ -176,7 +179,7 @@ class MetForm extends Widget_Base {
 		$default_data = [
 			'type'           => 'uploader',
 			'isFormUploader' => 'elementor',
-			'isRequired'     => ! empty( $item['required'] ),
+			'isRequired'     => isset( $mf_input_required ) && 'yes' === $mf_input_required,
 		];
 
 		$module_data = Shortcode::get_shortcode_data( $module_id );
@@ -196,7 +199,7 @@ class MetForm extends Widget_Base {
 			<?php if ( 'yes' == $mf_input_label_status ) : ?>
             <label class="mf-input-label"
                    for="mf-input-google-drive-upload-<?php echo esc_attr( $this->get_id() ); ?>">
-				<?php echo esc_html( Util::react_entity_support( $mf_input_label, $render_on_editor ) ); ?>
+				<?php echo self::label_text( $mf_input_label, $render_on_editor ); // Escaped in label_text() ?>
                 <span class="mf-input-required-indicator"><?php echo esc_html( ( $mf_input_required === 'yes' ) ? '*' : '' ); ?></span>
             </label>
 			<?php endif; ?>
@@ -226,7 +229,7 @@ class MetForm extends Widget_Base {
             />
 			<?php endif; ?>
 
-			<?php echo( '' !== trim( $mf_input_help_text ) ? sprintf( '<span class="mf-input-help"> %s </span>', esc_html( Util::react_entity_support( trim( $mf_input_help_text ), $render_on_editor ) ) ) : '' ); ?>
+			<?php echo( '' !== trim( $mf_input_help_text ) ? sprintf( '<span class="mf-input-help"> %s </span>', self::label_text( trim( $mf_input_help_text ), $render_on_editor ) ) : '' ); ?>
         </div>
 		<?php
 

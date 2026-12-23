@@ -41,6 +41,13 @@ class Shortcode {
     protected static $current_shortcode;
 
     /**
+     * Post id to use while resolving dynamic fields in AJAX previews.
+     *
+     * @var int
+     */
+    protected static $context_post_id = 0;
+
+    /**
      * Current user object (when logged in)
      *
      * @var \WP_User|null
@@ -63,6 +70,7 @@ class Shortcode {
      * @return string|bool|null The rendered HTML output or null if no data.
      */
     public function render_shortcode( $atts = [], $data = null ) {
+        $inline_context = !empty( $data ) || !empty( $atts['data'] );
         $this->fetch_data( $atts, $data );
         // Return early if shortcode data is not found
         if ( empty( $this->data ) ) {
@@ -84,7 +92,7 @@ class Shortcode {
         }
         // Handle async loading
         $async_loading = Helpers::get_settings( 'asyncLoading' );
-        if ( $async_loading && !empty( $this->data['id'] ) && !wp_doing_ajax() ) {
+        if ( $async_loading && !$inline_context && !empty( $this->data['id'] ) && !wp_doing_ajax() ) {
             ob_start();
             ?>
             <div class="igd igd-async"
@@ -100,8 +108,26 @@ class Shortcode {
             <?php 
             return ob_get_clean();
         }
+        // Preserve server-side integration configuration before rendering transforms folders.
+        if ( $inline_context ) {
+            $this->data['ajaxContext'] = Access::issue_context( $this->data );
+        }
         // Apply module configuration and render
         $this->apply_module_configuration();
+        // Client Reviews options for the picking screen
+        if ( class_exists( '\\IGD\\ClientReviews' ) && ('review' === $this->type || 'gallery' === $this->type && !empty( $this->data['photoProof'] )) ) {
+            $this->data['proofOptions'] = [
+                'enableTags'   => (bool) ClientReviews::setting( 'reviewEnableTags' ),
+                'showSummary'  => (bool) ClientReviews::setting( 'proofShowSummary' ),
+                'requireLabel' => (bool) ClientReviews::setting( 'proofRequireLabel' ),
+                'allowChanges' => (bool) ClientReviews::setting( 'proofAllowChanges' ),
+                'requireEmail' => (bool) ClientReviews::setting( 'proofRequireEmail' ),
+                'sendCopy'     => (bool) ClientReviews::setting( 'proofSendClientCopy' ),
+                'reviewTags'   => array_values( (array) ClientReviews::setting( 'reviewTags' ) ),
+                'email'        => ( $this->get_user_email() ?: '' ),
+                'name'         => ( $this->current_user ? $this->current_user->display_name : '' ),
+            ];
+        }
         return $this->generate_html();
     }
 
@@ -160,7 +186,8 @@ class Shortcode {
         if ( !isset( $this->data['showAccessDeniedMessage'] ) || !empty( $this->data['showAccessDeniedMessage'] ) ) {
             return $this->get_access_denied_message();
         }
-        return null;
+        return '';
+        // Access denied even when the denial message is hidden.
     }
 
     public function get_user_assigned_files() {
@@ -227,7 +254,18 @@ class Shortcode {
     public function get_data_from_attributes( $atts ) {
         // Check for encoded data attribute
         if ( !empty( $atts['data'] ) ) {
-            return json_decode( base64_decode( $atts['data'], true ), true );
+            if ( !is_string( $atts['data'] ) ) {
+                return null;
+            }
+            $data = json_decode( base64_decode( $atts['data'], true ), true );
+            if ( !is_array( $data ) ) {
+                return null;
+            }
+            // Editors without module-builder access cannot mint arbitrary account grants.
+            if ( current_user_can( 'manage_options' ) || Helpers::user_can_access( 'shortcode_builder' ) ) {
+                return $data;
+            }
+            return ( !empty( $data['id'] ) && is_scalar( $data['id'] ) && ctype_digit( (string) $data['id'] ) ? self::get_shortcode_data( $data['id'] ) : null );
         }
         // Check for shortcode ID attribute
         if ( empty( $atts['id'] ) ) {
@@ -239,7 +277,15 @@ class Shortcode {
         }
         // Fetch shortcode configuration from database
         $shortcode = $this->get_shortcode( $id );
-        return ( !empty( $shortcode ) ? $shortcode['config'] : null );
+        if ( empty( $shortcode ) || !is_array( $shortcode['config'] ) ) {
+            return null;
+        }
+        // The module's own ID, whatever its saved settings say: a module saved only once has no ID in
+        // its settings, and a duplicated one has the original's. Visitors' requests (uploads, browsing)
+        // are checked against the module with this ID.
+        $config = $shortcode['config'];
+        $config['id'] = (int) $shortcode['id'];
+        return $config;
     }
 
     /**
@@ -277,40 +323,29 @@ class Shortcode {
      * @return bool True if email verification is required.
      */
     private function requires_email_verification() {
-        if ( 'review' === $this->type ) {
-            return true;
+        $is_proof = 'review' === $this->type || 'gallery' === $this->type && !empty( $this->data['photoProof'] );
+        if ( !$is_proof ) {
+            return false;
         }
-        if ( 'gallery' === $this->type && !empty( $this->data['photoProof'] ) ) {
-            return true;
+        // Client Reviews can let guests start without the email screen
+        if ( class_exists( '\\IGD\\ClientReviews' ) && !ClientReviews::setting( 'proofRequireEmail' ) ) {
+            return false;
         }
-        return false;
+        return true;
     }
 
     private function get_user_email() {
         if ( $this->current_user ) {
             return $this->current_user->user_email;
         }
-        if ( !empty( $_COOKIE['igd_user_email'] ) ) {
+        if ( !empty( $_COOKIE['igd_user_email'] ) && is_string( $_COOKIE['igd_user_email'] ) ) {
             return sanitize_email( $_COOKIE['igd_user_email'] );
         }
         return null;
     }
 
     private function fetch_user_selection( $user_email ) {
-        // Fetch the selection based on the selection ID if provided
-        if ( !empty( $_GET['selection_id'] ) ) {
-            $selections = Proofing::instance()->get_selections( [
-                'id'           => intval( $_GET['selection_id'] ),
-                'shortcode_id' => $this->data['id'],
-            ] );
-        } else {
-            // Fetch the selection based on the user email
-            $selections = Proofing::instance()->get_selections( [
-                'email'        => $user_email,
-                'shortcode_id' => $this->data['id'],
-            ] );
-        }
-        return ( !empty( $selections ) ? reset( $selections ) : null );
+        return Proofing::instance()->get_user_selection( $this->data['id'], $_GET['selection_id'] ?? null );
     }
 
     /**
@@ -328,7 +363,9 @@ class Shortcode {
         // Rename
         $this->data['rename'] = !empty( $this->data['rename'] ) && $this->check_permission( 'rename' );
         // Upload
-        $this->data['upload'] = (!empty( $this->data['upload'] ) || !isset( $this->data['upload'] ) && !empty( $this->data['isFormUploader'] )) && $this->check_permission( 'upload' );
+        // Older builders saved upload=false for every module. Dedicated uploaders
+        // have no upload toggle; only browser modules use it to disable uploads.
+        $this->data['upload'] = ('uploader' === $this->type || !empty( $this->data['upload'] ) || !isset( $this->data['upload'] ) && !empty( $this->data['isFormUploader'] )) && $this->check_permission( 'upload' );
         // New Folder
         $this->data['newFolder'] = !empty( $this->data['newFolder'] ) && $this->check_permission( 'newFolder' );
         // moveCopy
@@ -336,7 +373,7 @@ class Shortcode {
         // Share
         $this->data['allowShare'] = !empty( $this->data['allowShare'] ) && $this->check_permission( 'allowShare' );
         // Search
-        $this->data['allowSearch'] = 'search' == $this->type || !empty( $this->data['allowSearch'] ) && $this->check_permission( 'allowSearch' );
+        $this->data['allowSearch'] = ('search' == $this->type || !empty( $this->data['allowSearch'] )) && $this->check_permission( 'allowSearch' );
         // Create
         $this->data['createDoc'] = !empty( $this->data['createDoc'] ) && $this->check_permission( 'createDoc' );
         // Edit
@@ -408,13 +445,13 @@ class Shortcode {
                 'name' => $search_template,
             ];
             // Add user data
-            if ( Helpers::contains_tags( 'user', $search_template ) ) {
+            if ( NameTemplates::contains_tags( 'user', $search_template ) ) {
                 if ( $this->current_user ) {
                     $tag_args['user'] = get_userdata( get_current_user_id() );
                 }
             }
             // Add the current post to the args
-            if ( Helpers::contains_tags( 'post', $search_template ) ) {
+            if ( NameTemplates::contains_tags( 'post', $search_template ) ) {
                 global $post;
                 if ( !empty( $post ) ) {
                     $tag_args['post'] = $post;
@@ -427,7 +464,7 @@ class Shortcode {
                     }
                 }
             }
-            $this->data['initialSearchTerm'] = Helpers::replace_template_tags( $tag_args );
+            $this->data['initialSearchTerm'] = NameTemplates::replace_template_tags( $tag_args );
         }
     }
 
@@ -443,7 +480,7 @@ class Shortcode {
         // Check if uploader module and selected folder is enabled
         if ( 'uploader' == $this->type && !empty( $this->data['uploadFolderSelection'] ) ) {
             if ( empty( $this->data['folders'] ) ) {
-                $this->data['folders'] = array_values( $this->data['uploadFolders'] ) ?? [];
+                $this->data['folders'] = array_values( (array) ($this->data['uploadFolders'] ?? []) );
             }
         }
         // First, we check if the 'type' is one of the specified values and 'folders' is not empty.
@@ -480,20 +517,29 @@ class Shortcode {
             'list'
         ] ) && !empty( $this->data['folderFiles'] ) ) {
             $files = [];
+            // File List: the files of a picked folder follow the module's sort, as they do in the other modules.
+            // Lists saved without a sort keep the order Drive returns (name, A to Z).
+            $list_sort = ( 'list' === $this->type && !empty( $this->data['sort']['sortBy'] ) ? $this->data['sort'] : [] );
             foreach ( $this->data['folders'] as $item ) {
                 if ( Helpers::is_dir( $item ) ) {
                     // Merge files from folder into $files array if it's a directory.
-                    if ( !empty( $this->data['mergeSubFolders'] ) ) {
-                        $files = array_merge( $files, Helpers::get_all_child_files( $item ) );
-                    } else {
-                        $files = array_merge( $files, Helpers::get_child_items( $item ) );
+                    $children = ( !empty( $this->data['mergeSubFolders'] ) ? Helpers::get_all_child_files( $item ) : Helpers::get_child_items( $item ) );
+                    if ( $list_sort && !empty( $children ) ) {
+                        $children = Helpers::sort_files( $children, $list_sort );
                     }
+                    $files = array_merge( $files, (array) $children );
                 } else {
                     // Otherwise, just add the single file.
                     $files[] = $item;
                 }
             }
             $this->data['folders'] = array_values( $files );
+        }
+        // File List: "Sort selected files too" sorts the whole list, picked files included.
+        // Off (as in lists made before this setting), picked files keep the order from the Source step.
+        // Sorted before the limit below, so "newest first" with a limit keeps the newest files.
+        if ( 'list' === $this->type && !empty( $this->data['initialFilesSorting'] ) && !empty( $this->data['sort']['sortBy'] ) ) {
+            $this->data['folders'] = Helpers::sort_files( $this->data['folders'], $this->data['sort'] );
         }
         // Apply file number limit
         if ( isset( $this->data['fileNumbers'] ) && $this->data['fileNumbers'] > 0 && count( $this->data['folders'] ) > $this->data['fileNumbers'] ) {
@@ -639,25 +685,80 @@ class Shortcode {
     }
 
     private function get_acf_dynamic_field_files( $field_key ) {
-        // Return early if the field key is empty or the 'get_field' function does not exist
-        if ( empty( $field_key ) || !function_exists( 'get_field' ) ) {
+        if ( empty( $field_key ) ) {
             return [];
         }
-        // Retrieve the files using the field key
-        $files = get_field( $field_key );
-        // If files are not empty, process each file
-        if ( !empty( $files ) && is_array( $files ) ) {
-            $files = array_map( function ( $file ) {
-                if ( isset( $file['account_id'] ) ) {
-                    // Rename the 'account_id' key to 'accountId'
-                    $file['accountId'] = $file['account_id'];
-                    $file['webViewLink'] = $file['view_link'];
-                }
-                return $file;
-            }, $files );
+        $post_id = self::get_context_post_id();
+        $files = $this->get_acf_dynamic_field_value( $field_key, $post_id );
+        $files = $this->decode_acf_dynamic_field_files( $files );
+        if ( empty( $files ) ) {
+            return [];
         }
-        return ( $files ?: [] );
-        // Ensure the function always returns an array
+        $files = array_filter( $files, 'is_array' );
+        return array_values( array_map( [$this, 'normalize_acf_dynamic_file'], $files ) );
+    }
+
+    private function get_acf_dynamic_field_value( $field_key, $post_id ) {
+        $files = null;
+        if ( function_exists( 'get_field' ) ) {
+            $files = ( $post_id ? get_field( $field_key, $post_id ) : get_field( $field_key ) );
+        }
+        if ( empty( $files ) && $post_id ) {
+            $files = get_post_meta( $post_id, $field_key, true );
+        }
+        return $files;
+    }
+
+    private function decode_acf_dynamic_field_files( $files ) {
+        if ( is_string( $files ) ) {
+            $decoded = json_decode( wp_unslash( $files ), true );
+            if ( is_array( $decoded ) ) {
+                return $decoded;
+            }
+        }
+        return ( is_array( $files ) ? $files : [] );
+    }
+
+    private function normalize_acf_dynamic_file( $file ) {
+        if ( isset( $file['account_id'] ) && empty( $file['accountId'] ) ) {
+            $file['accountId'] = $file['account_id'];
+        }
+        if ( isset( $file['view_link'] ) && empty( $file['webViewLink'] ) ) {
+            $file['webViewLink'] = $file['view_link'];
+        }
+        if ( isset( $file['icon_link'] ) && empty( $file['iconLink'] ) ) {
+            $file['iconLink'] = $file['icon_link'];
+        }
+        if ( isset( $file['thumbnail_link'] ) && empty( $file['thumbnailLink'] ) ) {
+            $file['thumbnailLink'] = $file['thumbnail_link'];
+        }
+        if ( !empty( $file['id'] ) ) {
+            $file['download_link'] = $this->build_acf_dynamic_download_link( $file );
+            $file['preview_link'] = PdfPreview::get_link( $file );
+        }
+        return $file;
+    }
+
+    private function build_acf_dynamic_download_link( $file ) {
+        $args = [
+            'igd_download' => 1,
+            'accountId'    => $file['accountId'] ?? '',
+            'ignore_limit' => 1,
+            'nonce'        => wp_create_nonce( ( is_user_logged_in() ? 'igd' : 'igd-shortcode-nonce' ) ),
+            'shortcodeId'  => $this->data['ajaxContext'] ?? $this->data['id'] ?? '',
+        ];
+        if ( $this->is_acf_dynamic_folder( $file ) ) {
+            $args['file_ids'] = base64_encode( wp_json_encode( [$file['id']] ) );
+        } else {
+            $args['id'] = $file['id'];
+        }
+        return add_query_arg( $args, home_url( '/' ) );
+    }
+
+    private function is_acf_dynamic_folder( $file ) {
+        $type = $file['type'] ?? $file['mimeType'] ?? '';
+        $target_type = $file['shortcutDetails']['targetMimeType'] ?? '';
+        return 'application/vnd.google-apps.folder' === $type || 'application/vnd.google-apps.folder' === $target_type;
     }
 
     private function get_slider_files() {
@@ -749,6 +850,20 @@ class Shortcode {
             $folder = reset( $this->data['folders'] );
             $this->data['account'] = Account::instance()->get_accounts( $folder['accountId'] );
         }
+        // Visitors see the account switcher only in "Everything in my Drive" mode. Otherwise
+        // they don't need the Google account's name, email, photo or storage, so keep those private.
+        if ( empty( $this->data['allFolders'] ) && !current_user_can( 'manage_options' ) ) {
+            $public = function ( $account ) {
+                return ( is_array( $account ) ? array_intersect_key( $account, array_flip( [
+                    'id',
+                    'root_id',
+                    'scope',
+                    'lost'
+                ] ) ) : $account );
+            };
+            $this->data['accounts'] = ( is_array( $this->data['accounts'] ) ? array_map( $public, $this->data['accounts'] ) : $this->data['accounts'] );
+            $this->data['account'] = $public( $this->data['account'] );
+        }
     }
 
     public function generate_html() {
@@ -756,7 +871,7 @@ class Shortcode {
         $height = ( !empty( $this->data['moduleHeight'] ) ? $this->data['moduleHeight'] : '' );
         switch ( $this->type ) {
             case 'embed':
-                $html = sprintf( '<div class="igd igd-shortcode-wrap igd-shortcode-embed">%s</div>', Helpers::get_embed_content( $this->data ) );
+                $html = sprintf( '<div class="igd igd-shortcode-wrap igd-shortcode-embed">%s</div>', Embeds::get_embed_content( $this->data ) );
                 break;
             default:
                 ob_start();
@@ -866,6 +981,15 @@ class Shortcode {
         $this->set_filters();
         $this->check_filters();
         $this->set_account();
+        // Sheet tables: the rows to show, read from the spreadsheet (cached, refreshed when it changes)
+        if ( 'table' === $this->type ) {
+            $this->data['table'] = ( class_exists( '\\IGD\\Sheets\\Tables' ) && igd_fs()->can_use_premium_code__premium_only() ? Sheets\Tables::instance()->for_module( $this->data ) : [
+                'error'  => __( 'Sheet tables need Integrate Google Drive PRO.', 'integrate-google-drive' ),
+                'reason' => 'pro',
+            ] );
+            // Visitors only get what they need: the table and its display settings
+            unset($this->data['accounts']);
+        }
     }
 
     /**
@@ -876,131 +1000,6 @@ class Shortcode {
             self::$instance = new self();
         }
         return self::$instance;
-    }
-
-    /***---- Module Builder Methods ----***/
-    public static function get_shortcode( $id ) {
-        global $wpdb;
-        $table = $wpdb->prefix . 'integrate_google_drive_shortcodes';
-        $shortcode = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$table} WHERE id=%d", $id ), ARRAY_A );
-        if ( !empty( $shortcode ) ) {
-            $config = maybe_unserialize( $shortcode['config'] );
-            $shortcode['config'] = $config;
-            $shortcode['locations'] = ( !empty( $shortcode['locations'] ) ? maybe_unserialize( $shortcode['locations'] ) : [] );
-        }
-        return $shortcode;
-    }
-
-    public static function get_shortcodes() {
-        global $wpdb;
-        $table = $wpdb->prefix . 'integrate_google_drive_shortcodes';
-        $shortcodes = $wpdb->get_results( "SELECT * FROM {$table} ORDER BY id DESC", ARRAY_A );
-        if ( !empty( $shortcodes ) ) {
-            foreach ( $shortcodes as &$shortcode ) {
-                $config = maybe_unserialize( $shortcode['config'] );
-                $should_apply_configuration = 'uploader' === $shortcode['type'] && (!empty( $config['uploadFolderSelection'] ) || !empty( $config['privateFolders'] ));
-                if ( $should_apply_configuration ) {
-                    $instance = new self();
-                    $instance->type = $config['type'] ?? $shortcode['type'];
-                    $instance->data = $config;
-                    $instance->apply_module_configuration();
-                    $config = $instance->data;
-                }
-                $shortcode['config'] = $config;
-                $shortcode['locations'] = ( !empty( $shortcode['locations'] ) ? maybe_unserialize( $shortcode['locations'] ) : [] );
-            }
-        }
-        return $shortcodes;
-    }
-
-    public static function get_shortcodes_count() {
-        global $wpdb;
-        $table = $wpdb->prefix . 'integrate_google_drive_shortcodes';
-        return $wpdb->get_var( "SELECT COUNT(*) FROM {$table}" );
-    }
-
-    public static function update_shortcode( $posted, $force_insert = false ) {
-        global $wpdb;
-        $table = $wpdb->prefix . 'integrate_google_drive_shortcodes';
-        $id = ( !empty( $posted['id'] ) ? intval( $posted['id'] ) : 0 );
-        // Sanitize & prepare fields
-        $status = ( !empty( $posted['status'] ) ? sanitize_key( $posted['status'] ) : 'on' );
-        $type = ( !empty( $posted['type'] ) ? sanitize_key( $posted['type'] ) : 'embed' );
-        $title = ( !empty( $posted['title'] ) ? sanitize_text_field( $posted['title'] ) : '' );
-        // fallback added after insert
-        $config = ( !empty( $posted['config'] ) ? maybe_serialize( $posted['config'] ) : maybe_serialize( $posted ) );
-        $data = [
-            'title'   => $title,
-            'status'  => $status,
-            'type'    => $type,
-            'user_id' => get_current_user_id(),
-            'config'  => $config,
-        ];
-        $data_format = [
-            '%s',
-            '%s',
-            '%s',
-            '%d',
-            '%s'
-        ];
-        if ( !empty( $posted['created_at'] ) ) {
-            $data['created_at'] = sanitize_text_field( $posted['created_at'] );
-            $data_format[] = '%s';
-        }
-        if ( !empty( $posted['updated_at'] ) ) {
-            $data['updated_at'] = sanitize_text_field( $posted['updated_at'] );
-            $data_format[] = '%s';
-        }
-        // Insert or update
-        if ( $force_insert || !$id ) {
-            $wpdb->insert( $table, $data, $data_format );
-            return $wpdb->insert_id;
-        }
-        // Update
-        $wpdb->update(
-            $table,
-            $data,
-            [
-                'id' => $id,
-            ],
-            $data_format,
-            ['%d']
-        );
-        return $id;
-    }
-
-    public static function duplicate_shortcode( $id ) {
-        if ( empty( $id ) ) {
-            return false;
-        }
-        $shortcode = self::get_shortcode( $id );
-        if ( $shortcode ) {
-            $shortcode = (array) $shortcode;
-            $shortcode['title'] = 'Copy of ' . $shortcode['title'];
-            $shortcode['created_at'] = current_time( 'mysql' );
-            $shortcode['updated_at'] = current_time( 'mysql' );
-            $shortcode['locations'] = serialize( [] );
-            $insert_id = self::update_shortcode( $shortcode, true );
-            $data = array_merge( $shortcode, [
-                'id'        => $insert_id,
-                'config'    => $shortcode['config'],
-                'locations' => [],
-            ] );
-            return $data;
-        }
-        return false;
-    }
-
-    public static function delete_shortcode( $id = false ) {
-        global $wpdb;
-        $table = $wpdb->prefix . 'integrate_google_drive_shortcodes';
-        if ( $id ) {
-            $wpdb->delete( $table, [
-                'id' => $id,
-            ], ['%d'] );
-        } else {
-            $wpdb->query( "TRUNCATE TABLE {$table}" );
-        }
     }
 
     public static function view() {
@@ -1015,7 +1014,8 @@ class Shortcode {
         $shortcode = Shortcode::get_shortcode( $shortcode_id );
         if ( !empty( $shortcode ) ) {
             $data = $shortcode['config'];
-            $apply_configuration = $apply_configuration || !empty( $config['privateFolders'] ) || 'uploader' === $shortcode['type'] && !empty( $config['uploadFolderSelection'] );
+            $data['id'] = $shortcode['id'];
+            // Applying configuration can fetch/create folders: only do so when explicitly requested.
             if ( $apply_configuration ) {
                 $instance = new self();
                 $instance->type = $data['type'] ?? $shortcode['type'];
@@ -1029,87 +1029,137 @@ class Shortcode {
 
     public static function set_current_shortcode( $shortcode_id ) {
         $shortcode_data = self::get_shortcode_data( $shortcode_id );
-        if ( !empty( $shortcode_data ) ) {
-            self::$current_shortcode = $shortcode_data;
-        }
+        self::$current_shortcode = $shortcode_data;
+    }
+
+    public static function set_request_context( $data ) {
+        self::$current_shortcode = $data;
     }
 
     public static function get_current_shortcode() {
         return self::$current_shortcode;
     }
 
-    /**
-     * Check if the user has specific action permission
-     *
-     * @param string $action
-     * @param $data
-     * @param $shortcode_data
-     *
-     * @return bool
-     */
-    public static function can_do( $action = '', $posted = [], $shortcode_data = false ) {
-        if ( !$shortcode_data ) {
-            $shortcode_data = self::get_current_shortcode();
+    public static function set_context_post_id( $post_id ) {
+        self::$context_post_id = absint( $post_id );
+    }
+
+    public static function get_context_post_id() {
+        if ( !empty( self::$context_post_id ) ) {
+            return self::$context_post_id;
         }
-        // Early exit if shortcode_data is empty
-        if ( empty( $shortcode_data ) ) {
-            return is_user_logged_in();
+        $post_id = get_the_ID();
+        return ( $post_id ? absint( $post_id ) : 0 );
+    }
+
+    /** Resolve access and source folders without running a listing or trusting request data. */
+    public static function get_authorized_config( $data ) {
+        if ( !is_array( $data ) || empty( $data ) || ($data['status'] ?? '') === 'off' ) {
+            return false;
         }
-        // Handle case where all folders are accessible
-        if ( !empty( $shortcode_data['allFolders'] ) || !empty( $shortcode_data['privateFolders'] ) ) {
-            if ( in_array( $action, ['get_files', 'search_files', 'switch_account'] ) ) {
-                return true;
+        $module = new self();
+        $module->fetch_data( [], $data );
+        $module->setup_current_user();
+        if ( !$module->check_user_has_permission() || Restrictions::instance()->should_password_protected( $data ) ) {
+            return false;
+        }
+        $module->set_permissions();
+        if ( !empty( $data['privateFolders'] ) ) {
+            $folders = get_user_meta( get_current_user_id(), 'igd_folders', true );
+            if ( empty( $folders ) && !empty( $data['createPrivateFolder'] ) && empty( $data['isFormUploader'] ) ) {
+                $folders = PrivateFolders::instance()->create_user_folder( get_current_user_id(), $data );
             }
+            $module->data['folders'] = ( is_array( $folders ) ? $folders : [] );
+            $module->data['allFolders'] = false;
+        } elseif ( !empty( $data['acfDynamicFiles'] ) ) {
+            $module->data['folders'] = ( !empty( $data['acfFieldKey'] ) ? array_values( $module->get_acf_dynamic_field_files( $data['acfFieldKey'] ) ) : [] );
+        } elseif ( 'uploader' === $module->type && !empty( $data['uploadFolderSelection'] ) ) {
+            $module->data['folders'] = $data['uploadFolders'] ?? $data['folders'] ?? [];
         }
-        $module_type = $shortcode_data['type'] ?? '';
-        switch ( $action ) {
-            case 'get_files':
-                // Handle specific folder access
-                if ( !empty( $folder = $posted['folder'] ) ) {
-                    $shortcode_folder_ids = array_map( function ( $folder ) {
-                        return $folder['id'];
-                    }, $shortcode_data['folders'] );
-                    $breadcrumbs_keys = array_keys( Helpers::get_breadcrumb( $folder ) );
-                    // check if any breadcrumb is in shortcode folders
-                    if ( !empty( array_intersect( $breadcrumbs_keys, $shortcode_folder_ids ) ) ) {
-                        return true;
-                    }
-                    return false;
-                }
-                break;
-            case 'search_files':
-                // Handle file search with specific conditions
-                return !empty( $shortcode_data['allowSearch'] ) || 'search' == $module_type;
-            case 'get_file':
-                return !empty( $shortcode_data['details'] );
-            case 'delete_files':
-                return !empty( $shortcode_data['canDelete'] );
-            case 'new_folder':
-                return !empty( $shortcode_data['newFolder'] );
-            case 'move_copy':
-                return !empty( $shortcode_data['moveCopy'] );
-            case 'rename':
-                return !empty( $shortcode_data['rename'] );
-            case 'preview':
-                return !isset( $shortcode_data['preview'] ) || !empty( $shortcode_data['preview'] );
-            case 'create_doc':
-                return !empty( $shortcode_data['createDoc'] );
-            case 'update_file_permission':
-                return 'media' == $module_type && !empty( $shortcode_data['allowEmbedPlayer'] );
-            case 'photo_proof':
-                return 'gallery' == $module_type && !empty( $shortcode_data['photoProof'] );
-            case 'upload':
-                return in_array( $module_type, ['uploader', 'browser'] );
-            case 'share':
-                return !empty( $shortcode_data['allowShare'] );
-            case 'download':
-                return !empty( $shortcode_data['download'] );
-            default:
-                // No valid action matched
-                return false;
+        $module->set_filters();
+        $module->set_notifications();
+        return $module->data;
+    }
+
+    /** Operation permission only. AJAX must also validate account/file scope with Access. */
+    public static function can_do( $action = '', $posted = [], $shortcode_data = false ) {
+        $data = ( $shortcode_data ?: self::get_current_shortcode() );
+        if ( empty( $data ) ) {
+            return false;
         }
-        // Action provided does not result in a clear decision
+        $module = new self();
+        $module->fetch_data( [], $data );
+        $module->setup_current_user();
+        if ( ($data['status'] ?? '') === 'off' || !$module->check_user_has_permission() || Restrictions::instance()->should_password_protected( $data ) ) {
+            return false;
+        }
+        $module->set_permissions();
+        $data = $module->data;
+        $keys = [
+            'delete_files'       => 'canDelete',
+            'new_folder'         => 'newFolder',
+            'move_copy'          => 'moveCopy',
+            'rename'             => 'rename',
+            'preview'            => 'preview',
+            'download'           => 'download',
+            'create_doc'         => 'createDoc',
+            'get_file'           => 'details',
+            'share'              => 'allowShare',
+            'update_description' => 'edit',
+            'search_files'       => 'allowSearch',
+            'photo_proof'        => 'photoProof',
+        ];
+        if ( isset( $keys[$action] ) ) {
+            return !empty( $data[$keys[$action]] );
+        }
+        if ( 'upload' === $action ) {
+            return in_array( $module->type, ['browser', 'uploader'], true ) && !empty( $data['upload'] );
+        }
+        if ( in_array( $action, ['get_files', 'switch_account'], true ) ) {
+            return in_array( $module->type, [
+                'browser',
+                'uploader',
+                'gallery',
+                'media',
+                'search',
+                'slider',
+                'embed',
+                'list',
+                'review'
+            ], true );
+        }
         return false;
+    }
+
+    // ---- Moved to ModuleStore ----
+    /** Moved to ModuleStore::get_shortcode(); kept for add-ons and older custom code. */
+    public static function get_shortcode( $id ) {
+        return ModuleStore::get_shortcode( $id );
+    }
+
+    /** Moved to ModuleStore::get_shortcodes(); kept for add-ons and older custom code. */
+    public static function get_shortcodes( $apply_configuration = true ) {
+        return ModuleStore::get_shortcodes( $apply_configuration );
+    }
+
+    /** Moved to ModuleStore::get_shortcodes_count(); kept for add-ons and older custom code. */
+    public static function get_shortcodes_count() {
+        return ModuleStore::get_shortcodes_count();
+    }
+
+    /** Moved to ModuleStore::update_shortcode(); kept for add-ons and older custom code. */
+    public static function update_shortcode( $posted, $force_insert = false ) {
+        return ModuleStore::update_shortcode( $posted, $force_insert );
+    }
+
+    /** Moved to ModuleStore::duplicate_shortcode(); kept for add-ons and older custom code. */
+    public static function duplicate_shortcode( $id ) {
+        return ModuleStore::duplicate_shortcode( $id );
+    }
+
+    /** Moved to ModuleStore::delete_shortcode(); kept for add-ons and older custom code. */
+    public static function delete_shortcode( $id = false ) {
+        return ModuleStore::delete_shortcode( $id );
     }
 
 }

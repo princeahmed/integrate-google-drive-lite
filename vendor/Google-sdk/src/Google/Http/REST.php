@@ -24,6 +24,14 @@ if ( ! class_exists( 'IGDGoogle_Client' ) ) {
  */
 class IGDGoogle_Http_REST {
 	/**
+	 * IGD: HTTP code of the last API error (0 after a successful call). Errors are logged, not thrown,
+	 * so callers read this to tell "file not found" from a rate limit or an expired token.
+	 *
+	 * @var int
+	 */
+	public static $lastErrorCode = 0;
+
+	/**
 	 * Executes a IGDGoogle_Http_Request and (if applicable) automatically retries
 	 * when errors occur.
 	 *
@@ -77,6 +85,8 @@ class IGDGoogle_Http_REST {
 		$code    = $response->getResponseHttpCode();
 		$body    = $response->getResponseBody();
 		$decoded = null;
+
+		self::$lastErrorCode = intval( $code ) >= 300 ? intval( $code ) : 0;
 
 		if ( ( intVal( $code ) ) >= 300 ) {
 			$decoded = json_decode( $body, true );

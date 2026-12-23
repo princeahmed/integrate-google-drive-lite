@@ -11,15 +11,7 @@ class PrivateFolders {
 	protected static $instance = null;
 
 	public function __construct() {
-		// Automatic creates private folders
-		if ( Helpers::get_settings( 'autoPrivateFolders' ) ) {
-			add_action( 'user_register', [ $this, 'maybe_create_user_folder' ] );
-			add_action( 'gform_user_registered', [ $this, 'maybe_create_user_folder' ] );
-
-			if ( Helpers::get_settings( 'deleteAutoPrivateFolders', false ) ) {
-				add_action( 'delete_user', [ $this, 'delete_user_folder' ] );
-			}
-		}
+		// Triggers, deletion and rules now live in UserFolders.
 	}
 
 	public function maybe_create_user_folder( $user_id ) {
@@ -30,11 +22,11 @@ class PrivateFolders {
 			'author',
 		] );
 
-		// Check if user role is allowed
+		// Check if user role is allowed (any of the user's roles counts)
 		if ( ! in_array( 'all', $allowed_user_roles ) ) {
 			$user = get_user_by( 'id', $user_id );
 
-			if ( ! in_array( $user->roles[0], $allowed_user_roles ) ) {
+			if ( ! $user || empty( array_intersect( (array) $user->roles, (array) $allowed_user_roles ) ) ) {
 				return;
 			}
 		}
@@ -76,8 +68,15 @@ class PrivateFolders {
 		];
 
 		// Get post to replace the post tags
-		if ( Helpers::contains_tags( 'post', $name_template ) ) {
+		if ( NameTemplates::contains_tags( 'post', $name_template ) ) {
 			$args['post'] = get_post();
+		}
+
+		// WooCommerce order/product tags
+		foreach ( [ 'wc_order', 'wc_product' ] as $key ) {
+			if ( ! empty( $data[ $key ] ) ) {
+				$args[ $key ] = $data[ $key ];
+			}
 		}
 
 		$user_folder = $this->create_folder( $args );
@@ -92,18 +91,29 @@ class PrivateFolders {
 					'email' => $user->user_email,
 				];
 
-				Permissions::share_file( $user_folder, $user_data );
+				if ( Permissions::share_file( $user_folder, $user_data ) ) {
+					$user_folder['igdShared'] = true;
+				}
 			}
 
 		}
 
-		update_user_meta( $user_id, 'igd_folders', [ $user_folder ] );
+		if ( empty( $user_folder ) ) {
+			return [];
+		}
+
+		// Add to the user's folders instead of replacing folders linked by hand
+		$existing = array_values( array_filter( (array) get_user_meta( $user_id, 'igd_folders', true ), static function ( $f ) use ( $user_folder ) {
+			return is_array( $f ) && ! empty( $f['id'] ) && $f['id'] !== $user_folder['id'];
+		} ) );
+
+		update_user_meta( $user_id, 'igd_folders', array_merge( $existing, [ $user_folder ] ) );
 
 		// Check if the template folder should be copied to the user folder
 		if ( ! empty( $template_folder ) ) {
 
 			// Check if the template folder is the same as the parent folder or the template folder and the parent folder not in the same account
-			if ( ( $template_folder['id'] != $parent_folder['id'] ) || ( $template_folder['accountId'] == $parent_folder['accountId'] ) ) {
+			if ( ! empty( $template_folder['id'] ) && $template_folder['id'] != $parent_folder['id'] && $template_folder['accountId'] == $parent_folder['accountId'] ) {
 				try {
 					$this->copy_folder( $template_folder, $user_folder['id'] );
 				} catch ( \Exception $e ) {
@@ -209,7 +219,7 @@ class PrivateFolders {
 		];
 
 		$app         = App::instance( $parent_folder['accountId'] );
-		$folder_name = Helpers::replace_template_tags( $args );
+		$folder_name = NameTemplates::replace_template_tags( $args );
 
 		$merge_folders = ! empty( $args['mergeFolders'] );
 		$folder_exist  = false;

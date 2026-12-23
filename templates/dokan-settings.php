@@ -172,7 +172,7 @@ $dokan_media_library = Helpers::get_settings( 'dokanMediaLibrary' );
 
                         <button class="igd-btn btn-info" type="button" id="igd-dokan-select-media-folders">
                             <i class="dashicons dashicons-open-folder"></i><span>
-                                <?php echo ! empty( $media_folders ) ? esc_html__( 'Update Folders', 'integrate-google-drive' ) : esc_html__( 'Select Folders', 'integrate-google-drive' ); ?>
+                                <?php echo ! empty( $media_folders ) ? esc_html__( 'Add Folders', 'integrate-google-drive' ) : esc_html__( 'Select Folders', 'integrate-google-drive' ); ?>
                             </span>
                         </button>
 

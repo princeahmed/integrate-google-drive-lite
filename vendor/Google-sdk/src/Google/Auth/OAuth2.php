@@ -104,10 +104,10 @@ class IGDGoogle_Auth_OAuth2 extends IGDGoogle_Auth_Abstract
         // We got here from the redirect from a successful authorization grant,
         // fetch the access token
         $request = new IGDGoogle_Http_Request(
-            self::OAUTH2_TOKEN_URI,
+            $this->tokenUri(),
             'POST',
             [],
-            $arguments
+            $this->tokenParams($arguments)
         );
         $request->disableGzip();
         $response = $this->client->getIo()->makeRequest($request);
@@ -612,10 +612,10 @@ class IGDGoogle_Auth_OAuth2 extends IGDGoogle_Auth_Abstract
         }
 
         $http = new IGDGoogle_Http_Request(
-            self::OAUTH2_TOKEN_URI,
+            $this->tokenUri(),
             'POST',
             [],
-            $params
+            $this->tokenParams($params)
         );
         $http->disableGzip();
 
@@ -631,6 +631,12 @@ class IGDGoogle_Auth_OAuth2 extends IGDGoogle_Auth_Abstract
         // END FIX
 
         $request = $this->client->getIo()->makeRequest($http);
+
+        // IGD: the plugin's token service (or Google behind it) can be busy for a moment; try once more
+        if (self::OAUTH2_TOKEN_URI !== $this->tokenUri() && $request->getResponseHttpCode() >= 500) {
+            sleep(1);
+            $request = $this->client->getIo()->makeRequest($http);
+        }
 
         // FIX: In case token needs to be refreshed during a streamed download
         // Restore original curl request options
@@ -659,6 +665,27 @@ class IGDGoogle_Auth_OAuth2 extends IGDGoogle_Auth_Abstract
             //new IGDGoogle_Auth_Exception("Error refreshing the OAuth2 token, message: '{$body}'", $code);
 	        error_log( 'OAuth2.php: Error refreshing the OAuth2 token, message: '.$body.' '.$code.' Line: '.__LINE__ );
         }
+    }
+
+    /**
+     * IGD: where token requests go. The plugin's built-in Google app has no client secret
+     * in the plugin; its requests go to the plugin's token service, which adds the secret.
+     */
+    private function tokenUri()
+    {
+        $config = $this->client->getClassConfig($this);
+
+        return is_array($config) && !empty($config['token_uri']) ? $config['token_uri'] : self::OAUTH2_TOKEN_URI;
+    }
+
+    /** IGD: leave an empty client secret out of the request. */
+    private function tokenParams($params)
+    {
+        if (is_array($params) && isset($params['client_secret']) && '' === (string) $params['client_secret']) {
+            unset($params['client_secret']);
+        }
+
+        return $params;
     }
 
     // Gets federated sign-on certificates to use for verifying identity tokens.

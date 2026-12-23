@@ -1,0 +1,86 @@
+.igd-divi-5-button {
+  appearance: none;
+  border: 0;
+  border-radius: 4px;
+  background: #2fb44b;
+  color: #fff;
+  cursor: pointer;
+  font: 600 13px/1.2 Open Sans, Helvetica, Arial, sans-serif;
+  padding: 9px 12px;
+}
+
+.igd-module-placeholder .igd-divi-5-button {
+  display: inline-flex;
+  margin-top: 8px;
+}
+
+.igd-module-placeholder .igd-divi-5-button + .igd-divi-5-button {
+  margin-left: 8px;
+}
+
+.igd-divi-5-button.is-secondary {
+  background: #f1f5f9;
+  color: #253041;
+}
+
+.igd-divi-5-select {
+  width: min(420px, 100%);
+  height: 38px;
+  margin: 12px auto;
+  border: 1px solid #d7dde7;
+  border-radius: 8px;
+  background: #fff;
+  color: #40495b;
+  display: block;
+  font: 400 14px/1.2 Open Sans, Helvetica, Arial, sans-serif;
+  padding: 0 12px;
+}
+
+.igd-module-placeholder .divider {
+  color: #98a2b3;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  justify-content: center;
+  margin: 18px 0;
+}
+
+.igd-module-placeholder .divider::before,
+.igd-module-placeholder .divider::after {
+  background: #e1e6ef;
+  content: "";
+  display: block;
+  height: 1px;
+  width: 64px;
+}
+
+.igd-divi-5-settings {
+  display: grid;
+  gap: 10px;
+}
+
+.igd-divi-5-settings-label {
+  color: #253041;
+  font-weight: 600;
+}
+
+.igd-divi-5-settings .igd-divi-5-select {
+  width: 100%;
+  margin: 0;
+}
+
+.igd-divi-5-settings .igd-divi-5-button {
+  justify-content: center;
+  width: 100%;
+}
+
+.igd-divi-5-preview-placeholder {
+  border: 1px dashed #b6c2d2;
+  color: #5c6676;
+  padding: 24px;
+  text-align: center;
+}
+
+.igd-divi-5-preview {
+  min-height: 80px;
+}

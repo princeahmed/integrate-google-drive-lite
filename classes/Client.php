@@ -23,6 +23,7 @@ class Client {
 	private $client_id;
 	private $client_secret;
 	private $redirect_uri;
+	private $token_uri = '';
 
 	public $account_id;
 	public $account = [];
@@ -35,7 +36,12 @@ class Client {
 	public function __construct( $account_id = null ) {
 
 		if ( ! class_exists( 'IGDGoogle_Client' ) ) {
-			require_once IGD_PATH . 'vendor/Google-sdk/src/Google/autoload.php';
+			$sdk = IGD_PATH . 'vendor/Google-sdk/src/Google/autoload.php';
+
+			// A partial upload can leave the SDK out; fail softly instead of a fatal error.
+			if ( file_exists( $sdk ) ) {
+				require_once $sdk;
+			}
 		}
 
 		$this->init_account( $account_id );
@@ -69,9 +75,15 @@ class Client {
 			apply_filters( 'igd/client_id', '885430345856-7dfh13l81oql8d8toae6ecs0865jbmsh.apps.googleusercontent.com' )
 		);
 
+		// The built-in Google app keeps no secret in the plugin. Only a site's own Google app has one here.
 		$this->client_secret = sanitize_text_field(
-			apply_filters( 'igd/client_secret', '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' )
+			apply_filters( 'igd/client_secret', '' )
 		);
+
+		// Without a secret, token requests go to the plugin's token service, which adds it
+		$this->token_uri = '' === $this->client_secret
+			? esc_url_raw( apply_filters( 'igd/token_uri', 'https://softlabbd.com/integrate-google-drive-token.php' ) )
+			: '';
 
 		$this->redirect_uri = esc_url_raw(
 			apply_filters( 'igd/redirect_uri', 'https://softlabbd.com/integrate-google-drive-oauth.php' )
@@ -87,6 +99,10 @@ class Client {
 
 		if ( $this->client instanceof \IGDGoogle_Client ) {
 			return $this->client;
+		}
+
+		if ( ! class_exists( 'IGDGoogle_Client' ) ) {
+			return new \WP_Error( 'igd_sdk_missing', __( 'Some plugin files are missing (Google library). Please reinstall Integrate Google Drive.', 'integrate-google-drive' ) );
 		}
 
 		return $this->client = $this->start_client();
@@ -116,6 +132,10 @@ class Client {
 		$this->client->setApplicationName( 'Integrate Google Drive - ' . sanitize_text_field( IGD_VERSION ) );
 		$this->client->setClientId( $this->client_id );
 		$this->client->setClientSecret( $this->client_secret );
+
+		if ( '' !== $this->token_uri ) {
+			$this->client->setClassConfig( 'IGDGoogle_Auth_OAuth2', 'token_uri', $this->token_uri );
+		}
 		$this->client->setRedirectUri( $this->redirect_uri );
 		$this->client->setAccessType( 'offline' );
 		$this->client->setApprovalPrompt( 'force' );
@@ -207,6 +227,21 @@ class Client {
 			}
 
 			$token = $this->get_client()->authenticate( $code );
+
+			// Google's consent screen lets people untick the Drive permission. Without it the
+			// account is useless, so refuse it here instead of saving an account that can't see files.
+			$requested_args = [];
+			parse_str( (string) wp_parse_url( $state, PHP_URL_QUERY ), $requested_args );
+			$requested_scope = ! empty( $requested_args['scope'] ) ? sanitize_key( $requested_args['scope'] ) : 'entire_drive';
+			$token_data      = is_array( $token ) ? $token : json_decode( (string) $token, true );
+
+			if ( is_array( $token_data ) && ! empty( $token_data['scope'] ) ) {
+				$granted = preg_split( '/\s+/', trim( (string) $token_data['scope'] ) );
+
+				if ( array_diff( Helpers::get_scopes_by_access_level( $requested_scope ), $granted ) ) {
+					return new \WP_Error( 'missing_drive_scope', __( 'Google did not share access to your Drive.', 'integrate-google-drive' ) );
+				}
+			}
 
 			$service = App::instance( $this->account_id )->getService();
 			$about   = $service->about->get( [ 'fields' => 'user,storageQuota' ] );

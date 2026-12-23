@@ -2,11 +2,10 @@
 
 namespace IGD\Integrations\Elementor;
 
-use IGD\App;
 use IGD\Enqueue;
+use IGD\FormUploads;
 use IGD\Helpers;
 use IGD\Shortcode;
-use IGD\Uploader;
 defined( 'ABSPATH' ) || exit;
 class Elementor {
     /**
@@ -30,129 +29,73 @@ class Elementor {
 
     public function register_form_fields( $fields_manager ) {
         $fields_manager->register( new Form() );
+        // Elementor caches the form widget's output ("Element Caching"). A Google Drive field's markup is made
+        // for one visitor (nonce, upload context tied to the user), so forms with one are rendered on each view.
+        add_filter(
+            'elementor/element/is_dynamic_content',
+            [Form::class, 'is_dynamic_form'],
+            10,
+            2
+        );
     }
 
+    /**
+     * Elementor Pro form submitted: rename the files uploaded through the Google Drive field and move them
+     * into an entry folder, as the field's module is set up to do.
+     */
     public function elementor_form_may_create_entry_folder( $record ) {
-        $fields = $record->get( 'fields' );
-        // Return early if fields are empty
+        $fields = (array) $record->get( 'fields' );
         if ( empty( $fields ) ) {
             return;
         }
-        // Prepare igd_fields array and populate tags array with field values
-        $igd_fields = [];
+        $form_fields = (array) $record->get_form_settings( 'form_fields' );
+        // Values for the %field_…% name tags, keyed by the field ID
+        $values = [];
         foreach ( $fields as $field ) {
-            if ( $field['type'] == 'google_drive_upload' ) {
-                $igd_fields[$field['id']] = $field;
+            if ( 'google_drive_upload' !== ($field['type'] ?? '') ) {
+                $values[$field['id']] = $field['value'] ?? '';
             }
         }
-        if ( !empty( $igd_fields ) ) {
-            $form_fields = $record->get_form_settings( 'form_fields' );
-            foreach ( $igd_fields as $id => $field ) {
-                $field_data_key = array_search( $id, array_column( $form_fields, 'custom_id' ) );
-                if ( $field_data_key === false ) {
-                    continue;
-                    // Exit early if field not found
-                }
-                $value = $field['value'];
-                if ( empty( $value ) ) {
-                    continue;
-                }
-                $files = [];
-                // Fetch file ids from the value text
-                preg_match_all( '/file\\/d\\/(.*?)\\/view/', $value, $matches );
-                $file_ids = $matches[1];
-                if ( empty( $file_ids ) ) {
-                    continue;
-                }
-                foreach ( $file_ids as $file_id ) {
-                    $files[] = App::instance()->get_file_by_id( $file_id );
-                }
-                if ( empty( $files ) ) {
-                    continue;
-                    // Exit early if no files
-                }
-                $field_data = $form_fields[$field_data_key];
-                $module_data = Shortcode::get_shortcode_data( $field_data['module_id'] );
-                $tag_data = [
-                    'form' => [
-                        'form_title' => $record->get_form_settings( 'form_name' ),
-                        'form_id'    => get_the_ID(),
-                    ],
-                ];
-                // Rename files
-                $extra_tags = $this->handle_elementor_form_field_tags( $fields );
-                $rename_files = [];
-                foreach ( $files as $file ) {
-                    // We will rename the file name
-                    $tag_data['name'] = $file['name'];
-                    $name = Helpers::replace_template_tags( $tag_data, $extra_tags );
-                    $rename_files[] = [
-                        'id'   => $file['id'],
-                        'name' => $name,
-                    ];
-                }
-                if ( !empty( $rename_files ) ) {
-                    App::instance()->rename_files( $rename_files );
-                }
-                // Create Entry Folder
-                $create_entry_folder = !empty( $module_data['createEntryFolders'] );
-                $create_private_folder = !empty( $module_data['createPrivateFolder'] );
-                if ( !$create_entry_folder && !$create_private_folder ) {
-                    continue;
-                }
-                $entry_folder_name_template = $module_data['entryFolderNameTemplate'] ?? 'Entry (%entry_id%) - %form_title% ';
-                if ( false !== strpos( $entry_folder_name_template, '%entry_id%' ) ) {
-                    $submit_actions = $record->get_form_settings( 'submit_actions' );
-                    if ( in_array( 'save-to-database', $submit_actions ) ) {
-                        global $wpdb;
-                        $table = "{$wpdb->prefix}e_submissions";
-                        $submission_id = $wpdb->get_var( "SELECT MAX(ID) FROM {$table}" );
-                        $tag_data['form']['entry_id'] = $submission_id;
-                    }
-                }
-                if ( Helpers::contains_tags( 'user', $entry_folder_name_template ) ) {
-                    if ( is_user_logged_in() ) {
-                        $tag_data['user'] = get_userdata( get_current_user_id() );
-                    }
-                }
-                if ( Helpers::contains_tags( 'post', $entry_folder_name_template ) ) {
-                    $referrer = wp_get_referer();
-                    if ( !empty( $referrer ) ) {
-                        $post_id = url_to_postid( $referrer );
-                        if ( !empty( $post_id ) ) {
-                            $tag_data['post'] = get_post( $post_id );
-                            if ( $tag_data['post']->post_type == 'product' ) {
-                                $tag_data['wc_product'] = wc_get_product( $post_id );
-                            }
-                        }
-                    }
-                }
-                $tag_data['name'] = $entry_folder_name_template;
-                $folder_name = Helpers::replace_template_tags( $tag_data, $extra_tags );
-                Uploader::instance()->create_entry_folder_and_move( $files, $folder_name, $module_data );
+        $entry_id = null;
+        foreach ( $fields as $field ) {
+            if ( 'google_drive_upload' !== ($field['type'] ?? '') || empty( $field['value'] ) ) {
+                continue;
             }
+            $settings_key = array_search( $field['id'], array_column( $form_fields, 'custom_id' ), true );
+            if ( false === $settings_key ) {
+                continue;
+            }
+            $module_id = (int) ($form_fields[$settings_key]['module_id'] ?? 0);
+            $files = FormUploads::claim( $field['value'], $module_id );
+            if ( empty( $files ) ) {
+                continue;
+            }
+            if ( null === $entry_id ) {
+                $entry_id = $this->elementor_submission_id( $record );
+            }
+            FormUploads::process( $files, $module_id, [
+                'form_title' => $record->get_form_settings( 'form_name' ),
+                'form_id'    => get_the_ID(),
+                'entry_id'   => $entry_id,
+                'fields'     => $values,
+                'tag_prefix' => 'field_',
+            ] );
         }
     }
 
-    private function handle_elementor_form_field_tags( $fields ) {
-        $extra_tags = [];
-        if ( !empty( $fields ) ) {
-            foreach ( $fields as $field ) {
-                if ( $field['type'] == 'google_drive_upload' ) {
-                    continue;
-                }
-                $field_id = $field['id'];
-                $field_value = $field['value'];
-                // Handle array values, such as checkboxes
-                if ( is_array( $field_value ) ) {
-                    $field_value = implode( ', ', $field_value );
-                }
-                $extra_tags['%' . $field_id . '%'] = $field_value;
-            }
+    /** The submission Elementor saved for this form, when its "Collect submissions" action is on. */
+    private function elementor_submission_id( $record ) {
+        if ( !in_array( 'save-to-database', (array) $record->get_form_settings( 'submit_actions' ), true ) ) {
+            return '';
         }
-        return $extra_tags;
+        global $wpdb;
+        // Runs after the form's actions, so the submission is already saved
+        return (string) $wpdb->get_var( $wpdb->prepare( "SELECT MAX(ID) FROM {$wpdb->prefix}e_submissions WHERE element_id = %s AND post_id = %d", (string) $record->get_form_settings( 'id' ), (int) get_the_ID() ) );
     }
 
+    /**
+     * MetForm submitted: the same for its Google Drive field. Runs after MetForm has saved the entry.
+     */
     public function metform_may_create_entry_folder(
         $form_id,
         $form_data,
@@ -160,116 +103,48 @@ class Elementor {
         $attributes
     ) {
         $input_widgets = \Metform\Widgets\Manifest::instance()->get_input_widgets();
-        $widget_input_data = get_post_meta( $form_id, '_elementor_data', true );
-        $widget_input_data = json_decode( $widget_input_data );
-        $widgets = \MetForm\Core\Entries\Map_El::data( $widget_input_data, $input_widgets )->get_el();
-        // Return early if fields are empty
+        $elementor = json_decode( (string) get_post_meta( $form_id, '_elementor_data', true ) );
+        $widgets = \MetForm\Core\Entries\Map_El::data( $elementor, $input_widgets )->get_el();
         if ( empty( $widgets ) ) {
             return;
         }
-        // Prepare igd_fields array and populate tags array with field values
-        $igd_widgets = [];
-        foreach ( $widgets as $key => $field ) {
-            if ( $field->widgetType == 'mf-igd-uploader' ) {
-                $igd_widgets[$key] = $field;
+        // Values for the %field_…% name tags, keyed by the field name
+        $values = [];
+        foreach ( $widgets as $key => $widget ) {
+            if ( 'mf-igd-uploader' !== ($widget->widgetType ?? '') ) {
+                $values[$key] = $form_data[$key] ?? '';
             }
         }
-        if ( empty( $igd_widgets ) ) {
-            return;
-        }
-        foreach ( $igd_widgets as $key => $widget ) {
-            if ( !isset( $form_data[$key] ) ) {
+        $entry_id = null;
+        foreach ( $widgets as $key => $widget ) {
+            if ( 'mf-igd-uploader' !== ($widget->widgetType ?? '') || empty( $form_data[$key] ) ) {
                 continue;
             }
-            $value = $form_data[$key];
-            if ( empty( $value ) ) {
+            $module_id = (int) ($widget->module_id ?? 0);
+            $files = FormUploads::claim( $form_data[$key], $module_id );
+            if ( empty( $files ) ) {
                 continue;
             }
-            $files = [];
-            // Fetch file ids from the value text
-            preg_match_all( '/file\\/d\\/(.*?)\\/view/', $value, $matches );
-            $file_ids = $matches[1];
-            if ( empty( $file_ids ) ) {
-                continue;
+            if ( null === $entry_id ) {
+                $entry_id = $this->metform_entry_id( $form_id, $form_settings );
             }
-            foreach ( $file_ids as $file_id ) {
-                $files[] = App::instance()->get_file_by_id( $file_id );
-            }
-            $module_data = Shortcode::get_shortcode_data( $widget->module_id );
-            $tag_data = [
-                'form' => [
-                    'form_title' => $form_settings['form_title'],
-                    'form_id'    => $form_id,
-                ],
-            ];
-            // Rename files
-            $extra_tags = $this->handle_met_form_field_tags( $widgets, $form_data );
-            $rename_files = [];
-            foreach ( $files as $file ) {
-                // We will rename the file name
-                $tag_data['name'] = $file['name'];
-                $name = Helpers::replace_template_tags( $tag_data, $extra_tags );
-                $rename_files[] = [
-                    'id'   => $file['id'],
-                    'name' => $name,
-                ];
-            }
-            if ( !empty( $rename_files ) ) {
-                App::instance()->rename_files( $rename_files );
-            }
-            // Create Entry Folder
-            $create_entry_folder = !empty( $module_data['createEntryFolders'] );
-            $create_private_folder = !empty( $module_data['createPrivateFolder'] );
-            if ( !$create_entry_folder && !$create_private_folder ) {
-                continue;
-            }
-            $entry_folder_name_template = $module_data['entryFolderNameTemplate'] ?? 'Entry (%entry_id%) - %form_title%';
-            if ( false !== strpos( $entry_folder_name_template, '%entry_id%' ) ) {
-                if ( $form_settings['store_entries'] ) {
-                    global $wpdb;
-                    $entry_id = $wpdb->get_var( "SELECT ID FROM {$wpdb->posts} WHERE post_type = 'metform-entry' ORDER BY ID DESC LIMIT 1" );
-                    $tag_data['form']['entry_id'] = $entry_id;
-                }
-            }
-            if ( Helpers::contains_tags( 'user', $entry_folder_name_template ) ) {
-                if ( is_user_logged_in() ) {
-                    $tag_data['user'] = get_userdata( get_current_user_id() );
-                }
-            }
-            if ( Helpers::contains_tags( 'post', $entry_folder_name_template ) ) {
-                $referrer = wp_get_referer();
-                if ( !empty( $referrer ) ) {
-                    $post_id = url_to_postid( $referrer );
-                    if ( !empty( $post_id ) ) {
-                        $tag_data['post'] = get_post( $post_id );
-                        if ( $tag_data['post']->post_type == 'product' ) {
-                            $tag_data['wc_product'] = wc_get_product( $post_id );
-                        }
-                    }
-                }
-            }
-            $tag_data['name'] = $entry_folder_name_template;
-            $folder_name = Helpers::replace_template_tags( $tag_data, $extra_tags );
-            Uploader::instance()->create_entry_folder_and_move( $files, $folder_name, $module_data );
+            FormUploads::process( $files, $module_id, [
+                'form_title' => $form_settings['form_title'] ?? '',
+                'form_id'    => $form_id,
+                'entry_id'   => $entry_id,
+                'fields'     => $values,
+                'tag_prefix' => 'field_',
+            ] );
         }
     }
 
-    private function handle_met_form_field_tags( $widgets, $form_data ) {
-        $extra_tags = [];
-        if ( !empty( $widgets ) ) {
-            foreach ( $widgets as $key => $field ) {
-                if ( $field->widgetType == 'mf-igd-uploader' ) {
-                    continue;
-                }
-                $field_value = $form_data[$key];
-                // Handle array values, such as checkboxes
-                if ( is_array( $field_value ) ) {
-                    $field_value = implode( ', ', $field_value );
-                }
-                $extra_tags['%' . $key . '%'] = $field_value;
-            }
+    /** The entry MetForm just saved for this form, when it stores entries. */
+    private function metform_entry_id( $form_id, $form_settings ) {
+        if ( empty( $form_settings['store_entries'] ) ) {
+            return '';
         }
-        return $extra_tags;
+        global $wpdb;
+        return (string) $wpdb->get_var( $wpdb->prepare( "SELECT MAX(p.ID) FROM {$wpdb->posts} p\n                INNER JOIN {$wpdb->postmeta} m ON m.post_id = p.ID AND m.meta_key = 'metform_entries__form_id'\n                WHERE p.post_type = 'metform-entry' AND m.meta_value = %d", (int) $form_id ) );
     }
 
     public function editor_scripts() {
@@ -282,10 +157,14 @@ class Elementor {
         wp_style_add_data( 'igd-elementor-editor', 'rtl', 'replace' );
     }
 
+    /**
+     * Register the plugin's front-end assets for Elementor. They are enqueued only on pages that use them:
+     * the widgets list them as dependencies and the shortcode enqueues them when it renders.
+     */
     public function frontend_scripts() {
-        Enqueue::instance()->frontend_scripts();
-        wp_enqueue_style( 'igd-frontend' );
-        wp_enqueue_script( 'igd-frontend' );
+        if ( !wp_script_is( 'igd-frontend', 'registered' ) ) {
+            Enqueue::instance()->frontend_scripts();
+        }
     }
 
     public function preview_scripts() {
@@ -334,10 +213,10 @@ class Elementor {
     public static function builder_empty_placeholder( $type, $module_id = null ) {
         $key = str_replace( 'igd_', '', $type );
         $titles = [
-            'igd_shortcodes' => __( 'Google Drive Modules', 'integrate-google-drive' ),
+            'igd_shortcodes' => __( 'Google Drive Module', 'integrate-google-drive' ),
         ];
         $title = $titles[$type] ?? __( 'Google Drive Module', 'integrate-google-drive' );
-        $shortcodes = Shortcode::get_shortcodes();
+        $shortcodes = Shortcode::get_shortcodes( false );
         $description = ( 'shortcodes' == $key ? __( 'Choose a saved module to insert.', 'integrate-google-drive' ) : sprintf( __( 'Choose a saved %s module to insert.', 'integrate-google-drive' ), $title ) );
         $description2 = ( 'shortcodes' == $key ? __( 'Build a new Google Drive module from scratch.', 'integrate-google-drive' ) : sprintf( __( 'Build a new %s module from scratch.', 'integrate-google-drive' ), $title ) );
         ?>

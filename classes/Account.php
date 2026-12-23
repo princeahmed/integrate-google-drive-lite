@@ -195,7 +195,7 @@ class Account {
 				'/create-course',
 			] as $pattern
 		) {
-			if ( str_contains( $referer, $pattern ) ) {
+			if ( false !== strpos( $referer, $pattern ) ) {
 				return get_current_user_id();
 			}
 		}

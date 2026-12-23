@@ -14,12 +14,24 @@ defined( 'ABSPATH' ) || exit();
  */
 class App {
 
+    /** Raw Drive items of the folders listed in this request (for ListingCache). */
+    public static $listed = [];
+
+
     /**
      * Singleton instance
      *
      * @var App|null
      */
     public static $instance = null;
+
+    /**
+     * Why the last single-file lookup on Drive failed: 404 when the file is gone, another HTTP code when
+     * Drive could not answer (rate limit, expired token, network), 0 when it worked.
+     *
+     * @var int
+     */
+    public static $last_lookup_error = 0;
 
     /**
      * Google API client
@@ -114,8 +126,10 @@ class App {
             $folder_id = $args['folder']['shortcutDetails']['targetId'];
         }
 
+        $is_cached_folder = Helpers::is_cached_folder( $folder_id, $folder_account_id );
+
         // Fetch or retrieve files from cache
-        if ( $args['from_server'] || ! Helpers::is_cached_folder( $folder_id, $folder_account_id ) ) {
+        if ( Access::$current || $args['from_server'] || ! $is_cached_folder ) {
 
             $files = $this->fetch_files_from_server( $folder_id, $folder_account_id, $args );
 
@@ -125,13 +139,26 @@ class App {
                 return $data;
             }
 
-            // Process and cache files
-            $this->insert_files( $files, $folder_id, $folder_account_id );
+            // Process and cache files (a validated cached listing is already stored)
+            if ( ! isset( ListingCache::$hits[ $folder_account_id . ':' . $folder_id ] ) ) {
+                $files = $this->insert_files( $files, $folder_id, $folder_account_id );
+            }
 
             $files = $this->apply_filters_and_sorting( $files, $filters, $sort );
 
         } else {
             $files = Files::get( $folder_id, $folder_account_id, $filters, $sort );
+
+            if ( empty( $files ) && ! Files::has_folder_files( $folder_id, $folder_account_id ) ) {
+                Helpers::delete_cached_folder_marker( $folder_id, $folder_account_id );
+
+                $files = $this->fetch_files_from_server( $folder_id, $folder_account_id, $args );
+
+                if ( ! empty( $files ) ) {
+                    $files = $this->insert_files( $files, $folder_id, $folder_account_id );
+                    $files = $this->apply_filters_and_sorting( $files, $filters, $sort );
+                }
+            }
         }
 
         if ( empty( $files ) ) {
@@ -181,6 +208,19 @@ class App {
             return $this->get_shared_drives( $folder_account_id );
         }
 
+        // A listing ListingCache validated in this request: no Drive request needed
+        $list_key = $folder_account_id . ':' . $folder_id;
+        if ( empty( $args['q'] ) && isset( ListingCache::$hits[ $list_key ] ) ) {
+            $files = [];
+            foreach ( ListingCache::$hits[ $list_key ] as $item ) {
+                $mapped = Helpers::file_map( $item, $folder_account_id );
+                if ( ! empty( $mapped['id'] ) ) { $files[] = $mapped; }
+            }
+            return $files;
+        }
+
+        $listed = [];
+
         // Build query parameters
         $params = $this->build_list_params( $folder_id, $args );
         $files  = [];
@@ -196,16 +236,23 @@ class App {
 
                 if ( ! empty( $items ) ) {
                     foreach ( $items as $item ) {
-                        $files[] = Helpers::file_map( $item, $folder_account_id );
+                        if ( Access::$current ) { Access::$current->remember_server_file( $item, $folder_account_id ); }
+                        $listed[] = $item;
+                        $mapped = Helpers::file_map( $item, $folder_account_id );
+                        if ( ! empty( $mapped['id'] ) ) { $files[] = $mapped; }
                     }
                 }
 
             } catch ( \Exception $e ) {
                 error_log( 'IGD: Failed to fetch files from server - ' . $e->getMessage() );
-
+                if ( Access::$current ) { throw $e; }
                 return [];
             }
         } while ( ! empty( $page_token ) );
+
+        if ( empty( $args['q'] ) ) {
+            self::$listed[ $list_key ] = $listed;
+        }
 
         return $files;
     }
@@ -221,7 +268,7 @@ class App {
     private function build_list_params( $folder_id, $args ) {
 
         $folder   = $args['folder'];
-        $drive_id = $folder['driveId'] ?? '';
+        $drive_id = $this->resolve_folder_drive_id( $folder );
 
         $params = [
                 'fields'                    => $this->list_fields,
@@ -245,6 +292,36 @@ class App {
         $params['q'] = $this->build_query( $folder_id, $args['q'] );
 
         return $params;
+    }
+
+    /**
+     * Resolve the shared drive ID for a folder when older saved folder data is
+     * missing driveId.
+     *
+     * @param array $folder Folder data.
+     *
+     * @return string
+     */
+    public function resolve_folder_drive_id( $folder ) {
+
+        if ( ! empty( $folder['driveId'] ) ) {
+            return $folder['driveId'];
+        }
+
+        if ( empty( $folder['id'] ) ) {
+            return '';
+        }
+
+        $folder_id   = $folder['id'];
+        $special_ids = [ 'root', 'computers', 'shared-drives', 'shared', 'starred' ];
+
+        if ( in_array( $folder_id, $special_ids, true ) || $folder_id === ( $this->account['root_id'] ?? '' ) ) {
+            return '';
+        }
+
+        $file = $this->get_file_by_id( $folder_id, true );
+
+        return ! empty( $file['driveId'] ) ? $file['driveId'] : '';
     }
 
     /**
@@ -330,9 +407,9 @@ class App {
             return $files;
         }
 
-        return array_filter( $files, function ( $file ) {
+        return array_values( array_filter( $files, function ( $file ) {
             return empty( $file['parents'] ) && empty( $file['shared'] );
-        } );
+        } ) );
     }
 
     /**
@@ -419,6 +496,13 @@ class App {
      */
     public function get_file_by_id( $id, $from_server = false ) {
 
+        if ( Access::$current ) {
+            if ( 'shared-drives' === $id && Access::$current->unrestricted( $this->account_id ) ) {
+                return $this->get_shared_drives( $this->account_id );
+            }
+            return Access::$current->file( $id, $this->account_id );
+        }
+
         if ( 'shared-drives' === $id ) {
             return $this->get_shared_drives( $this->account_id );
         }
@@ -444,7 +528,14 @@ class App {
      * @return array|false File data or false if error.
      */
     private function fetch_file_from_server( $id ) {
+        self::$last_lookup_error = 0;
+
         try {
+            $rest = class_exists( 'IGDGoogle_Http_REST' );
+
+            if ( $rest ) {
+                \IGDGoogle_Http_REST::$lastErrorCode = 0;
+            }
 
             $item = $this->service->files->get( $id, [
                     'supportsAllDrives' => true,
@@ -453,7 +544,21 @@ class App {
 
             // Check if file exists and is not trashed
             if ( ! $this->is_valid_file( $item ) ) {
-                do_action( 'igd_trash_detected', $id, $this->account_id );
+                $code    = $rest ? (int) \IGDGoogle_Http_REST::$lastErrorCode : 0;
+                $trashed = is_object( $item ) && method_exists( $item, 'getId' ) && ! empty( $item->getId() ) && ! empty( $item->trashed );
+
+                // Drive answers every failed lookup with an error body. Only "not found" (or a trashed file)
+                // means the file is gone; a rate limit or an expired token says nothing about the file.
+                if ( 404 === $code || $trashed ) {
+                    self::$last_lookup_error = 404;
+
+                    Files::delete( [ 'id' => $id ] );
+                    Helpers::delete_thumbnails( [ $id ] );
+
+                    do_action( 'igd_trash_detected', $id, $this->account_id );
+                } else {
+                    self::$last_lookup_error = $code ?: 500;
+                }
 
                 return false;
             }
@@ -465,7 +570,9 @@ class App {
             return $file;
 
         } catch ( \Exception $e ) {
-            error_log( 'IGD SDK ERROR - GET FILE BY ID: ' . $e->getMessage() );
+            self::$last_lookup_error = (int) $e->getCode() ?: 500;
+
+            Helpers::debug_log( 'Get file by id: ' . $e->getMessage() );
 
             return false;
         }
@@ -528,7 +635,7 @@ class App {
                 'fields'            => $this->list_fields,
                 'supportsAllDrives' => true,
                 'pageSize'          => 1,
-                'q'                 => "name = '{$name}' and trashed = false",
+                'q'                 => "name = '" . str_replace( [ '\\', "'" ], [ '\\\\', "\\'" ], $name ) . "' and trashed = false",
         ];
 
         if ( ! empty( $folder_id ) ) {
@@ -563,7 +670,7 @@ class App {
             return $file;
 
         } catch ( \Exception $e ) {
-            error_log( 'IGD SDK ERROR - GET FILE BY NAME: ' . $e->getMessage() );
+            Helpers::debug_log( 'Get file by name: ' . $e->getMessage() );
 
             return false;
         }
@@ -788,6 +895,8 @@ class App {
 
         } catch ( \Exception $e ) {
             return "An error occurred: " . $e->getMessage();
+        } finally {
+            $this->client->setUseBatch( false );
         }
 
     }
@@ -850,6 +959,7 @@ class App {
             }
 
             $batch_result = $batch->execute();
+            $this->client->setUseBatch( false );
 
             $copied_files = [];
             foreach ( $batch_result as $file ) {
@@ -888,52 +998,49 @@ class App {
      *
      * @param array $file_ids Array of file IDs to delete.
      *
-     * @return string|void Error message or void on success.
+     * @return array|\WP_Error Per-file outcomes.
      */
     public function delete( $file_ids ) {
+        $deleted = [];
+        $failed = [];
+        if ( ! is_array( $file_ids ) || empty( $file_ids ) ) {
+            return new \WP_Error( 'igd_delete_failed', __( 'No files to delete.', 'integrate-google-drive' ) );
+        }
         try {
-
-            // Validate input
-            if ( empty( $file_ids ) || ! is_array( $file_ids ) ) {
-                return 'No files to delete.';
+            // Fetch metadata before enabling SDK batch mode (which defers GET requests too).
+            $files = [];
+            foreach ( $file_ids as $id ) {
+                $files[$id] = Access::$current ? Access::$current->file( $id, $this->account_id, false ) : $this->get_file_by_id( $id, true );
             }
-
             $this->client->setUseBatch( true );
             $batch = new \IGDGoogle_Http_Batch( $this->client );
-
-            foreach ( $file_ids as $file_id ) {
-
-                // Get file info before deleting
-                $file = self::instance( $this->account_id )->get_file_by_id( $file_id );
-
-                // Log the deletion
-                do_action( 'igd_insert_log', [
-                        'type'      => 'delete',
-                        'file_id'   => $file_id,
-                        'file_name' => ! empty( $file['name'] ) ? $file['name'] : '',
-                        'file_type' => ! empty( $file['type'] ) ? $file['type'] : '',
-                        'account'   => $this->account_id,
-                ] );
-
-                // Remove from cache
-                Files::delete( [ 'id' => $file_id ] );
-
-                // Trigger deletion hook
-                do_action( 'igd_delete_file', $file_id, $this->account_id );
-
-                // Mark file as trashed in Google Drive
-                $trashed_file = new \IGDGoogle_Service_Drive_DriveFile();
-                $trashed_file->setTrashed( true );
-
-                $batch->add( $this->service->files->update( $file_id, $trashed_file, [ 'supportsAllDrives' => true ] ), $file_id );
+            foreach ( $file_ids as $id ) {
+                $trashed = new \IGDGoogle_Service_Drive_DriveFile();
+                $trashed->setTrashed( true );
+                $batch->add( $this->service->files->update( $id, $trashed, [ 'supportsAllDrives' => true, 'fields' => 'id,trashed' ] ), $id );
             }
-
-            $batch->execute();
-            $this->client->setUseBatch( false );
-
+            $results = $batch->execute();
+            foreach ( $file_ids as $id ) {
+                $result = $results['response-' . $id] ?? $results[$id] ?? null;
+                if ( ! is_object( $result ) || $result instanceof \Exception || ! method_exists( $result, 'getId' ) || (string) $result->getId() !== (string) $id || ! $result->getTrashed() ) {
+                    $failed[] = $id;
+                    continue;
+                }
+                $deleted[] = $id;
+                Files::delete( [ 'id' => $id ] );
+                do_action( 'igd_insert_log', [
+                    'type' => 'delete', 'file_id' => $id, 'account' => $this->account_id,
+                    'file_name' => $files[$id]['name'] ?? '', 'file_type' => $files[$id]['type'] ?? '',
+                ] );
+                do_action( 'igd_delete_file', $id, $this->account_id );
+            }
         } catch ( \Exception $e ) {
-            return sprintf( 'An error occurred: %s', $e->getMessage() );
+            $failed = array_values( array_diff( $file_ids, $deleted ) );
+        } finally {
+            $this->client->setUseBatch( false );
         }
+        $result = [ 'deleted' => $deleted, 'failed' => $failed ];
+        return $failed ? new \WP_Error( 'igd_delete_failed', __( 'Some files could not be deleted.', 'integrate-google-drive' ), $result ) : $result;
     }
 
     /**
@@ -961,7 +1068,7 @@ class App {
         try {
             $response = $this->service->files->listFiles( $params );
         } catch ( \Exception $e ) {
-            error_log( '[IGD] Failed to search app folder: ' . $e->getMessage() );
+            Helpers::debug_log( 'Search app folder: ' . $e->getMessage() );
 
             return false;
         }

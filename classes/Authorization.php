@@ -149,6 +149,14 @@ class Authorization {
 		} catch ( \Exception $exception ) {
 			$this->set_is_valid( false );
 
+			// A connection problem (Google or the plugin's token service could not be reached) is not a lost
+			// authorization: the next request tries again.
+			if ( $exception instanceof \IGDGoogle_IO_Exception ) {
+				error_log( 'Integrate Google Drive - Message: ' . sprintf( 'Could not reach the token server, will try again: %s', $exception->getMessage() ) );
+
+				return $this->get_client();
+			}
+
 			if ( ! wp_next_scheduled( 'igd_lost_authorization_notice', [ $account['id'] ] ) ) {
 				wp_schedule_event( time(), 'daily', 'igd_lost_authorization_notice', [ $account['id'] ] );
 			}

@@ -16,7 +16,7 @@ class Shortcodes extends Widget_Base {
 	}
 
 	public function get_title() {
-		return __( 'Google Drive Modules', 'integrate-google-drive' );
+		return __( 'Google Drive Module', 'integrate-google-drive' );
 	}
 
 	public function get_icon() {
@@ -52,12 +52,12 @@ class Shortcodes extends Widget_Base {
 
 		$this->start_controls_section( $this->get_name(),
 			[
-				'label' => __( 'Google Drive Modules', 'integrate-google-drive' ),
+				'label' => __( 'Google Drive Module', 'integrate-google-drive' ),
 				'tab'   => Controls_Manager::TAB_CONTENT,
 			]
 		);
 
-		$shortcodes = Shortcode::get_shortcodes();
+		$shortcodes = Shortcode::get_shortcodes( false );
 
 		$options = [
 			'' => __( 'Select Module', 'integrate-google-drive' ),

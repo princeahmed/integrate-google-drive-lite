@@ -44,6 +44,8 @@ class Uploader {
 			$data[ $field ] = ! empty( $data[ $field ] ) ? $data[ $field ] : '';
 		}
 
+		$data['size'] = isset( $data['size'] ) && '' !== $data['size'] ? $data['size'] : 0;
+
 		$data['overwrite']               = isset( $data['overwrite'] ) && filter_var( $data['overwrite'], FILTER_VALIDATE_BOOLEAN );
 		$data['isWooCommerceUploader']   = ! empty( $data['isWooCommerceUploader'] );
 		$data['wcUploadFolderSelection'] = ! empty( $data['wcUploadFolderSelection'] );
@@ -80,8 +82,11 @@ class Uploader {
 			$tag_args['wc_product'] = $product;
 
 			// Check if WC() is exists
-			if ( function_exists( 'WC' ) ) {
-				WC()->session->get( 'igd_wc_upload_data_' . $product_id, $data );
+			if ( ! $order && function_exists( 'WC' ) && WC()->session ) {
+				if ( ! WC()->session->has_session() ) {
+					WC()->session->set_customer_session_cookie( true );
+				}
+				WC()->session->set( 'igd_wc_upload_data_' . $product_id, $data );
 			}
 
 			// Get upload folder from product settings
@@ -89,13 +94,13 @@ class Uploader {
 		}
 
 		// Rename file
-		if ( Helpers::contains_tags( 'user', $name_template ) ) {
-			if ( is_user_logged_in() ) {
+		if ( NameTemplates::contains_tags( 'user', $name_template ) ) {
+			if ( empty( $tag_args['wc_order'] ) && is_user_logged_in() ) {
 				$tag_args['user'] = get_userdata( get_current_user_id() );
 			}
 		}
 
-		if ( Helpers::contains_tags( 'post', $name_template ) ) {
+		if ( NameTemplates::contains_tags( 'post', $name_template ) ) {
 			$referrer = wp_get_referer();
 
 			if ( ! empty( $referrer ) ) {
@@ -109,14 +114,27 @@ class Uploader {
 			}
 		}
 
-		$name = Helpers::replace_template_tags( $tag_args );
+		$name = NameTemplates::replace_template_tags( $tag_args );
+
+		if ( Access::$current ) { Access::$current->validate_upload( $name, $data ); }
 
 		// Overwrite flag
-		$file_exist = $data['overwrite'] ? $this->app->get_file_by_name( $name, $data['folderId'], current_user_can( 'manage_options' ) ) : false;
+		$file_exist = $data['overwrite'] ? $this->app->get_file_by_name( $name, $data['folderId'], true ) : false;
+
+        $receipt = '';
+        if ( Access::$current ) {
+            Access::$current->folder( $data['folderId'], $this->account_id );
+            if ( $file_exist ) {
+                $existing = Access::$current->file( $file_exist['id'], $this->account_id, false );
+                if ( ! in_array( $data['folderId'], $existing['parents'] ?? [], true ) ) { Access::deny(); }
+            }
+            $receipt = UploadReceipt::issue( $this->account_id, $data['folderId'], ! $file_exist );
+        }
 
 		try {
 
 			$file = new \IGDGoogle_Service_Drive_DriveFile();
+            if ( $receipt ) { $file->setAppProperties( [ 'igdUploadReceipt' => hash( 'sha256', $receipt ) ] ); }
 			$file->setName( $name );
 			$file->setMimeType( $data['type'] );
 			$file->setDescription( $data['description'] );
@@ -153,9 +171,11 @@ class Uploader {
 
 			$this->client->setDefer( false );
 
-			return $url;
+			return $receipt ? [ 'url' => $url, 'uploadReceipt' => $receipt ] : $url;
 
 		} catch ( \Exception $exception ) {
+            $this->client->setDefer( false );
+            UploadReceipt::consume( $receipt );
 			return [ 'error' => $exception->getMessage() ];
 		}
 	}
@@ -187,7 +207,7 @@ class Uploader {
 		$file['permissions']['canDownload'] = ! empty( $file['webContentLink'] ) || ! empty( $file['exportLinks'] );
 
 		//exportAs
-		$file['exportAs'] = Helpers::get_export_as( $file['mimeType'] );
+		$file['exportAs'] = Embeds::get_export_as( $file['mimeType'] );
 
 		Files::add_file( $file, $file['parents'][0] );
 
@@ -212,9 +232,10 @@ class Uploader {
 			$last_folder = ! empty( $last_folder ) ? end( $last_folder ) : $parent_folder;
 
 			// Check if folder is already exists
-			$folder_exists = $app->get_file_by_name( $name, $last_folder, current_user_can( 'manage_options' ) );
+			$folder_exists = $app->get_file_by_name( $name, $last_folder, true );
 
 			if ( $folder_exists ) {
+                if ( Access::$current ) { $folder_exists = Access::$current->folder( $folder_exists['id'], $this->account_id ); }
 				$last_folders[ $folder_path ] = $folder_exists['id'];
 
 				continue;
@@ -238,6 +259,19 @@ class Uploader {
 
 	}
 
+    /** Rename form uploads through the accounts that received them. */
+    public static function rename_form_files( $renames, $files ) {
+        $accounts = array_column( $files, 'accountId', 'id' );
+        $groups = [];
+        foreach ( $renames as $rename ) {
+            $account = $accounts[ $rename['id'] ] ?? '';
+            if ( $account ) { $groups[ $account ][] = $rename; }
+        }
+        foreach ( $groups as $account => $group ) {
+            App::instance( $account )->rename_files( $group );
+        }
+    }
+
 	/**
 	 * @param $files
 	 * @param $folder_name
@@ -249,6 +283,11 @@ class Uploader {
 	 */
 	public function create_entry_folder_and_move( $files = [], $folder_name = '', $shortcode_data = [] ) {
 
+		if ( empty( $files ) ) { return []; }
+		$first_file = reset( $files );
+		if ( $this->account_id !== $first_file['accountId'] ) {
+			return self::instance( $first_file['accountId'] )->create_entry_folder_and_move( $files, $folder_name, $shortcode_data );
+		}
 		$file_ids = [];
 
 		foreach ( $files as $file ) {

@@ -6,6 +6,7 @@ use Elementor\Controls_Manager;
 use ElementorPro\Modules\Forms\Classes;
 use ElementorPro\Modules\Forms\Fields\Field_Base;
 use IGD\Shortcode;
+use IGD\FormUploads;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -18,6 +19,23 @@ class Form extends Field_Base {
     public $depended_styles = [
             'igd-frontend',
     ];
+
+    /**
+     * Whether a form widget has a Google Drive upload field, for Elementor's element cache.
+     */
+    public static function is_dynamic_form( $is_dynamic, $raw_data ) {
+        if ( $is_dynamic || 'form' !== ( $raw_data['widgetType'] ?? '' ) ) {
+            return $is_dynamic;
+        }
+
+        foreach ( (array) ( $raw_data['settings']['form_fields'] ?? [] ) as $field ) {
+            if ( 'google_drive_upload' === ( $field['field_type'] ?? '' ) ) {
+                return true;
+            }
+        }
+
+        return $is_dynamic;
+    }
 
     public function get_type() {
         return 'google_drive_upload';
@@ -43,21 +61,7 @@ class Form extends Field_Base {
             return;
         }
 
-        $shortcodes = Shortcode::get_shortcodes();
-
-        $shortcodes = array_filter( $shortcodes, function ( $shortcode ) {
-            return 'browser' === $shortcode['type'] || 'uploader' === $shortcode['type'];
-        } );
-
-        $options = [
-                '' => __( 'Select Module', 'integrate-google-drive' ),
-        ];
-
-        if ( ! empty( $shortcodes ) ) {
-            foreach ( $shortcodes as $shortcode ) {
-                $options[ $shortcode['id'] ] = $shortcode['title'];
-            }
-        }
+        $options = [ '' => __( 'Select Module', 'integrate-google-drive' ) ] + FormUploads::module_options();
 
         $field_controls = [
                 'module_id' => [
@@ -117,31 +121,20 @@ class Form extends Field_Base {
 
     public function validation( $field, Classes\Form_Record $record, Classes\Ajax_Handler $ajax_handler ) {
 
-        // Get the module data
-        $form_fields = $record->get_form_settings( 'form_fields' );
+        $form_fields = (array) $record->get_form_settings( 'form_fields' );
 
-        // Search for the field data where the custom_id matches the field id
-        $field_data_key = array_search( $field['id'], array_column( $form_fields, 'custom_id' ) );
-        if ( $field_data_key === false ) {
-            return; // Exit early if field not found
+        // The field's settings, found by its ID
+        $field_data_key = array_search( $field['id'], array_column( $form_fields, 'custom_id' ), true );
+        if ( false === $field_data_key ) {
+            return;
         }
 
-        $field_data = $form_fields[ $field_data_key ];
+        // Minimum number of files
+        $module_id = (int) ( $form_fields[ $field_data_key ]['module_id'] ?? 0 );
+        $error     = FormUploads::min_files_error( $module_id, count( FormUploads::ids_from_value( $field['value'] ?? '' ) ) );
 
-        // Parse and retrieve minimum file uploads setting, if any
-        $module_data = Shortcode::get_shortcode_data( $field_data['module_id'], true );
-
-        $min_file_uploads = $module_data['minFiles'] ?? 0;
-
-        // Validate file uploads only if minimum file uploads is more than 0
-        if ( $min_file_uploads > 0 ) {
-            $files = explode( ' ),', $field['value'] );
-
-            // If $files is not an array or if it contains fewer items than required
-            if ( ! is_array( $files ) || count( $files ) < $min_file_uploads ) {
-                /* translators: %d: minimum file uploads */
-                $ajax_handler->add_error( $field['id'], sprintf( __( 'Please upload at least %d file(s)', 'integrate-google-drive' ), $min_file_uploads ) );
-            }
+        if ( $error ) {
+            $ajax_handler->add_error( $field['id'], $error );
         }
     }
 
